@@ -172,6 +172,9 @@ def main():
         end = min(nframes - 1, int(fps * MAX_CLIP_SEC)) if MAX_CLIP_SEC > 0 else max(0, nframes - 1)
         cache = clip_dir / "cache"
         out_mp4 = clip_dir / "overlay.mp4"
+        # CPU runners: skip overlay encode (play-log QC only needs events/analytics).
+        skip_render = os.environ.get("QC_SKIP_RENDER", "1").strip() not in ("0", "false", "False")
+        timeout_s = float(os.environ.get("CLIP_TIMEOUT_SEC", "1500"))
         cmd = [
             sys.executable,
             str(PKG / "hockey_research" / "render_nhl_broadcast.py"),
@@ -187,16 +190,23 @@ def main():
             "--out-width", str(OUT_W),
             "--fast",
         ]
+        if skip_render:
+            cmd.append("--skip-render")
         env = dict(os.environ)
         env["HOCKEY_WEIGHTS_DIR"] = str(ROOT)
         t0 = time.time()
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+        try:
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
+            timed_out = False
+        except subprocess.TimeoutExpired as e:
+            timed_out = True
+            res = subprocess.CompletedProcess(cmd, 124, e.stdout or "", (e.stderr or "") + f"\nTimeoutExpired after {timeout_s}s")
         elapsed = round(time.time() - t0, 1)
-        overlay_ok = res.returncode == 0 and out_mp4.exists()
-        if res.returncode != 0:
+        overlay_ok = (not skip_render) and res.returncode == 0 and out_mp4.exists()
+        if res.returncode != 0 or timed_out:
             tail = (res.stderr or res.stdout or "").strip().splitlines()[-8:]
             (clip_dir / "render_err.txt").write_text("\n".join(tail))
-            # Detection may have finished before overlay encode (e.g. missing ffmpeg).
+            # Detection may have finished before overlay encode / timeout.
             # Prefer salvaging events/playlog from cache over hard-failing the clip.
             cdirs_tmp = list(clip_dir.glob("*_cache")) + ([cache] if cache.exists() else [])
             cdir_tmp = next(
@@ -204,10 +214,10 @@ def main():
                 None,
             )
             if cdir_tmp is None:
-                print(f"[qc] FAIL {cid} ec={res.returncode}", flush=True)
-                reports.append({**c, "status": "render_fail", "elapsed_s": elapsed})
+                print(f"[qc] FAIL {cid} ec={res.returncode} timeout={timed_out}", flush=True)
+                reports.append({**c, "status": "timeout" if timed_out else "render_fail", "elapsed_s": elapsed})
                 continue
-            print(f"[qc] WARN {cid} render ec={res.returncode} — salvaging cache events", flush=True)
+            print(f"[qc] WARN {cid} ec={res.returncode} timeout={timed_out} — salvaging cache events", flush=True)
 
         # Prefer cache subdir if render nested it
         cdirs = list(clip_dir.glob("*_cache")) + ([cache] if cache.exists() else [])
