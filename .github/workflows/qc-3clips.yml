@@ -23,25 +23,15 @@ jobs:
         run: |
           pip install -U pip
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install ultralytics opencv-python-headless pandas pillow numpy kaggle
+          pip install ultralytics opencv-python-headless pandas pillow numpy six
 
-      - name: Fetch weights from Kaggle dataset
+      - name: Fetch weights from GitHub Release
         env:
-          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p ~/.kaggle
-          # Prefer access token secret if set
-          if [ -n "${{ secrets.KAGGLE_TOKEN }}" ]; then
-            echo "${{ secrets.KAGGLE_TOKEN }}" > ~/.kaggle/access_token
-            chmod 600 ~/.kaggle/access_token
-            printf '{"username":"%s","key":"%s"}\n' "${KAGGLE_USERNAME:-emily99102}" "${{ secrets.KAGGLE_TOKEN }}" > ~/.kaggle/kaggle.json
-          else
-            printf '{"username":"%s","key":"%s"}\n' "$KAGGLE_USERNAME" "$KAGGLE_KEY" > ~/.kaggle/kaggle.json
-          fi
-          chmod 600 ~/.kaggle/kaggle.json
-          kaggle datasets download -d emily99102/nhl-10k-runtime -p /tmp/nhl_rt --unzip
-          unzip -qo /tmp/nhl_rt/nhl_weights_bundle.zip -d /tmp/nhl_unz
+          set -euo pipefail
+          gh release download weights-v1 -R emilyfehr99/nhl-10k-qc-actions -p 'nhl_weights_bundle.zip' -D /tmp
+          unzip -qo /tmp/nhl_weights_bundle.zip -d /tmp/nhl_unz
           if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then
             cp -a /tmp/nhl_unz/nhl_weights_bundle/. .
           else
