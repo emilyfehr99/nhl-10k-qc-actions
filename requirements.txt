@@ -4,3 +4,7 @@ pandas
 pillow
 numpy
 kaggle
+scipy
+tqdm
+pyyaml
+requests

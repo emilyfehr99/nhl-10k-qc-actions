@@ -23,7 +23,7 @@ jobs:
         run: |
           pip install -U pip
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install ultralytics opencv-python-headless pandas pillow numpy six
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
 
       - name: Fetch weights from GitHub Release
         env:
@@ -50,7 +50,22 @@ jobs:
           QC_N_CLIPS: "3"
           MAX_CLIP_SEC: "12"
           QC_OUT_WIDTH: "960"
-        run: python -u run_qc.py
+        run: |
+          set -euo pipefail
+          python -u run_qc.py
+          python - <<'PY'
+          import json, sys
+          from pathlib import Path
+          rep = Path("nhl_10k_qc/qc_report.json")
+          assert rep.exists(), "missing qc_report.json"
+          rows = json.loads(rep.read_text())
+          ok = [r for r in rows if r.get("status") == "ok"]
+          print("ok", len(ok), "/", len(rows))
+          for r in rows:
+              print(r.get("clip_id"), r.get("nhl_type"), r.get("status"), r.get("n_events"))
+          if not ok:
+              sys.exit("all clips failed — see nhl_10k_qc/*/render_err.txt")
+          PY
 
       - name: Upload QC artifacts
         if: always()
