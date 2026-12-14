@@ -954,10 +954,12 @@ def main() -> None:
             # Persist POST-tracking identities (players.csv stays pre-tracking for cache reuse)
             pl_df.to_csv(cache / "players_tracked.csv", index=False)
 
-    # Run audited micro-event detector ONLY on live main-broadcast play (suppress slow-mo/zoom replay shots!)
+    # Run audited micro-event detector on live main-broadcast play (suppress true close-up replay).
+    # GT failure (CHI@FLA clip1): shot0=preroll (0 events), shot1 live OZ FOV=53.5ft was killed by
+    # med_fov<58 + break — emptied the play-log despite a tracked GOAL in shot1.
     ev_parts = []
-    # Merge contiguous live calibrated segments (bridging 1-2 frame strobe flashes like [0,311],[311,312],[312,449])
     live_f_set: set[int] = set()
+    live_has_events = False
     for s_idx, (sa, sb) in enumerate(shots):
         if (sb - sa) <= 2:
             continue
@@ -965,7 +967,6 @@ def main() -> None:
             f for f in f_indices[sa:sb]
             if H_i2f_map.get(f) is not None and (res_map.get(f) is None or (np.isfinite(res_map[f]) and res_map[f] <= 2.8))
         }
-        # First-principles replay gate: tight FOV and/or bad residual after a cut ⇒ celebration/replay
         fov_ft = []
         res_vals = []
         for f in sf_s:
@@ -980,45 +981,46 @@ def main() -> None:
             except Exception:
                 pass
             rv = res_map.get(f)
-            # Exclude synthetic hold/OF/strobe fill markers (>=1.95) — only BA residuals for replay
             if rv is not None and np.isfinite(rv) and float(rv) < 1.95:
                 res_vals.append(float(rv))
         med_fov = float(np.median(fov_ft)) if fov_ft else 999.0
         med_res = float(np.median(res_vals)) if res_vals else 0.0
         cov = len(sf_s) / max(sb - sa, 1)
+        # Close-up celebration/replay only — OZ broadcast zoom often sits ~50–56ft (still live).
         is_replay = (
-            (s_idx > 0 and med_fov < 58.0)
+            (s_idx > 0 and med_fov < 42.0)
             or (s_idx > 0 and med_res > 1.85 and med_fov < 72.0)
             or (s_idx > 0 and cov < 0.35)
-            or (s_idx > 0 and (sb - sa) < 20 and med_fov < 70.0)
+            or (s_idx > 0 and (sb - sa) < 20 and med_fov < 55.0)
         )
         if is_replay:
             print(f"REPLAY SUPPRESS shot={s_idx} fov={med_fov:.1f}ft res={med_res:.2f} cov={cov:.2f}")
-            if live_f_set:
+            # Stop only after we already have live events (post-goal replay). Never let a
+            # preroll-only live_f_set + false zoom gate wipe the actual scoring play.
+            if live_has_events:
                 break
             continue
         if len(sf_s) >= 6:
             live_f_set.update(sf_s)
-        elif live_f_set:
-            # First uncalibrated cut after live play = celebration/replay boundary -> stop collecting live events!
+            agx_seg = EV.infer_segment_attack_nets(pl_df, [set(sf_s)])[0]
+            ev_seg = EV.detect_events(
+                pl_df[pl_df["frame"].isin(sf_s)],
+                pk_df[pk_df["frame"].isin(sf_s)],
+                attack_gx_override=agx_seg,
+            )
+            if len(ev_seg):
+                ev_parts.append(ev_seg)
+                live_has_events = True
+        elif live_has_events:
+            # Uncalibrated cut after real live events ⇒ celebration/replay boundary
             break
-    if len(live_f_set) >= 6:
-        agx_live = EV.infer_segment_attack_nets(pl_df, [live_f_set])[0]
-        ev_s = EV.detect_events(
-            pl_df[pl_df["frame"].isin(live_f_set)],
-            pk_df[pk_df["frame"].isin(live_f_set)],
-            attack_gx_override=agx_live,
-        )
-        if len(ev_s):
-            ev_parts.append(ev_s)
     events_df = pd.concat(ev_parts, ignore_index=True).sort_values(["t", "frame"]).reset_index(drop=True) if ev_parts else pd.DataFrame()
-    # QC / skip-render: live-segment gate can empty the play-log when FOV falsely flags
-    # early cuts as replay. Full-track detect on the (already truncated) window is GT.
-    if args.skip_render and len(pl_df) and len(pk_df):
+    # If segment splits still under-count, full-window detect on truncated QC clips is authoritative.
+    if (args.skip_render or len(events_df) == 0) and len(pl_df) and len(pk_df):
         ev_full = EV.detect_events(pl_df, pk_df)
         if len(ev_full) > len(events_df):
             print(
-                f"SKIP_RENDER_EVENTS: live={len(events_df)} → full={len(ev_full)}",
+                f"EVENTS_FULL_FALLBACK: live={len(events_df)} → full={len(ev_full)}",
                 flush=True,
             )
             events_df = ev_full

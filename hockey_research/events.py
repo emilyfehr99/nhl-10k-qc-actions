@@ -361,6 +361,46 @@ def sanitize_puck_tracks(
             if len(pk) < 3:
                 return pk
 
+    # 2c) Kill constant-step linear synthetic coasts (GT CHI@FLA clip3: x≈-73 locked,
+    # dy≈-0.925 every frame @ score=0.50 for 23 frames — Viterbi bridge drifting to boards).
+    if "score" in pk.columns and "t" in pk.columns and len(pk) >= 8:
+        ts2 = pk["t"].to_numpy(dtype=float)
+        xs2 = pk["x_ft"].to_numpy(dtype=float)
+        ys2 = pk["y_ft"].to_numpy(dtype=float)
+        sc2 = pk["score"].to_numpy(dtype=float)
+        drop = np.zeros(len(pk), dtype=bool)
+        i = 0
+        while i < len(pk) - 7:
+            if not (0.44 <= float(sc2[i]) <= 0.56):
+                i += 1
+                continue
+            j = i + 1
+            while j < len(pk) and 0.44 <= float(sc2[j]) <= 0.56 and (ts2[j] - ts2[j - 1]) <= 0.12:
+                j += 1
+            if j - i < 8:
+                i += 1
+                continue
+            dxs = np.diff(xs2[i:j])
+            dys = np.diff(ys2[i:j])
+            if len(dxs) < 7:
+                i += 1
+                continue
+            # Near-constant step vector + low lateral jitter ⇒ synthetic bridge, not puck
+            step_std = float(np.hypot(np.std(dxs), np.std(dys)))
+            step_mean = float(np.hypot(np.mean(dxs), np.mean(dys)))
+            x_span = float(abs(xs2[j - 1] - xs2[i]))
+            y_span = float(abs(ys2[j - 1] - ys2[i]))
+            locked_axis = x_span <= 1.5 or y_span <= 1.5
+            if step_mean >= 0.35 and step_std <= 0.12 and locked_axis:
+                drop[i:j] = True
+                i = j
+                continue
+            i += 1
+        if drop.any():
+            pk = pk.loc[~drop].reset_index(drop=True)
+            if len(pk) < 3:
+                return pk
+
     # 3) Static false-positive lock suppression (<0.5 ft for >1.5s, no skater within 4 ft, not on a faceoff dot)
     ts = pk["t"].to_numpy(dtype=float) if "t" in pk.columns else pk["frame"].to_numpy(dtype=float) / 30.0
     xs = pk["x_ft"].to_numpy(dtype=float)
