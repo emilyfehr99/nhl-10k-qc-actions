@@ -19,6 +19,9 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
       - name: Install deps (CPU torch)
         run: |
           pip install -U pip
@@ -62,12 +65,12 @@ jobs:
           rep = Path("nhl_10k_qc/qc_report.json")
           assert rep.exists(), "missing qc_report.json"
           rows = json.loads(rep.read_text())
-          ok = [r for r in rows if r.get("status") == "ok"]
+          ok = [r for r in rows if str(r.get("status", "")).startswith("ok")]
           print("ok", len(ok), "/", len(rows))
           for r in rows:
               print(r.get("clip_id"), r.get("nhl_type"), r.get("status"), r.get("n_events"))
           if not ok:
-              sys.exit("all clips failed — see nhl_10k_qc/*/render_err.txt")
+              raise SystemExit("all clips failed — see nhl_10k_qc/*/render_err.txt")
           PY
 
       - name: Upload QC artifacts

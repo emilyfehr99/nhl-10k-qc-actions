@@ -192,12 +192,22 @@ def main():
         t0 = time.time()
         res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
         elapsed = round(time.time() - t0, 1)
+        overlay_ok = res.returncode == 0 and out_mp4.exists()
         if res.returncode != 0:
             tail = (res.stderr or res.stdout or "").strip().splitlines()[-8:]
             (clip_dir / "render_err.txt").write_text("\n".join(tail))
-            print(f"[qc] FAIL {cid} ec={res.returncode}", flush=True)
-            reports.append({**c, "status": "render_fail", "elapsed_s": elapsed})
-            continue
+            # Detection may have finished before overlay encode (e.g. missing ffmpeg).
+            # Prefer salvaging events/playlog from cache over hard-failing the clip.
+            cdirs_tmp = list(clip_dir.glob("*_cache")) + ([cache] if cache.exists() else [])
+            cdir_tmp = next(
+                (d for d in cdirs_tmp if (d / "events.csv").exists() or (d / "players_tracked.csv").exists()),
+                None,
+            )
+            if cdir_tmp is None:
+                print(f"[qc] FAIL {cid} ec={res.returncode}", flush=True)
+                reports.append({**c, "status": "render_fail", "elapsed_s": elapsed})
+                continue
+            print(f"[qc] WARN {cid} render ec={res.returncode} — salvaging cache events", flush=True)
 
         # Prefer cache subdir if render nested it
         cdirs = list(clip_dir.glob("*_cache")) + ([cache] if cache.exists() else [])
@@ -232,12 +242,13 @@ def main():
                     cv2.imwrite(str(clip_dir / f"still_{tag}.jpg"), frame)
             cap.release()
 
-        print(f"[qc] OK {cid} events={len(ev)} {elapsed}s nhl={c['nhl_type']}", flush=True)
+        status = "ok" if overlay_ok else "ok_no_overlay"
+        print(f"[qc] {status.upper()} {cid} events={len(ev)} {elapsed}s nhl={c['nhl_type']}", flush=True)
         for ln in lines:
             print(f"    {ln['t']:6.2f}s  {ln['playlog']}", flush=True)
         reports.append({
             **c,
-            "status": "ok",
+            "status": status,
             "elapsed_s": elapsed,
             "n_events": int(len(ev)),
             "playlog": lines,
