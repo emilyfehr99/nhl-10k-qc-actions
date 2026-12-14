@@ -1012,6 +1012,16 @@ def main() -> None:
         if len(ev_s):
             ev_parts.append(ev_s)
     events_df = pd.concat(ev_parts, ignore_index=True).sort_values(["t", "frame"]).reset_index(drop=True) if ev_parts else pd.DataFrame()
+    # QC / skip-render: live-segment gate can empty the play-log when FOV falsely flags
+    # early cuts as replay. Full-track detect on the (already truncated) window is GT.
+    if args.skip_render and len(pl_df) and len(pk_df):
+        ev_full = EV.detect_events(pl_df, pk_df)
+        if len(ev_full) > len(events_df):
+            print(
+                f"SKIP_RENDER_EVENTS: live={len(events_df)} → full={len(ev_full)}",
+                flush=True,
+            )
+            events_df = ev_full
     # Remap play-log "#track_id" → stable roster slot numbers (HOME_S03 → #3).
     # Keep events.track_id as the real tracker id (slot collision HOME_S01/AWAY_S01 both = 1).
     if len(events_df) and len(pl_df) and "player_id" in pl_df.columns:

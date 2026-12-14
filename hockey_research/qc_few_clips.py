@@ -28,7 +28,8 @@ from render_modern import _format_event_editorial  # noqa: E402
 QC = Path(os.environ.get("HOCKEY_QC_DIR", str(ROOT / "runs" / "nhl_10k_qc")))
 QC.mkdir(parents=True, exist_ok=True)
 N_CLIPS = int(os.environ.get("QC_N_CLIPS", "3"))
-MAX_CLIP_SEC = float(os.environ.get("MAX_CLIP_SEC", "12"))
+# Goal highlights often celebrate ~15–18s in; 12s truncates the actual GOAL (GT clip3).
+MAX_CLIP_SEC = float(os.environ.get("MAX_CLIP_SEC", "20"))
 OUT_W = int(os.environ.get("QC_OUT_WIDTH", "960"))
 SKIP_RENDER = os.environ.get("QC_SKIP_RENDER", "1").strip() not in ("0", "false", "False")
 TIMEOUT_S = float(os.environ.get("CLIP_TIMEOUT_SEC", "1800"))
@@ -155,8 +156,8 @@ def find_cache(clip_dir: Path, cache: Path) -> Path | None:
     return None
 
 
-def build_events_from_cache(cdir: Path, clip_dir: Path):
-    """Recompute events from tracked CSVs (authoritative) or reuse events.csv."""
+def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str):
+    """Recompute events+analytics from tracked CSVs (authoritative vs live-filter)."""
     import pandas as pd
 
     pl_f = cdir / "players_tracked.csv"
@@ -171,13 +172,28 @@ def build_events_from_cache(cdir: Path, clip_dir: Path):
         raise ValueError(f"empty tracks players={len(pl)} pucks={len(pkr)}")
     pks = EV.sanitize_puck_tracks(pkr, pl)
     ev = EV.detect_events(pl, pks)
-    ev.to_csv(clip_dir / "events.csv", index=False)
-    # Prefer pipeline events.csv if it has rows and ours is empty (shouldn't happen)
+    # Prefer richer of rebuild vs pipeline (pipeline may be empty after false replay suppress)
     pipe_ev = cdir / "events.csv"
-    if len(ev) == 0 and pipe_ev.exists() and pipe_ev.stat().st_size > 10:
-        ev = pd.read_csv(pipe_ev)
-        ev.to_csv(clip_dir / "events.csv", index=False)
-    return ev
+    if pipe_ev.exists() and pipe_ev.stat().st_size > 10:
+        try:
+            pev = pd.read_csv(pipe_ev)
+            if len(pev) > len(ev):
+                ev = pev
+        except Exception:
+            pass
+    ev.to_csv(clip_dir / "events.csv", index=False)
+    ev.to_csv(cdir / "events.csv", index=False)
+    fps = 60.0
+    if "t" in pl.columns and "frame" in pl.columns and len(pl):
+        fr = pl["frame"].astype(float)
+        tt = pl["t"].astype(float)
+        dfps = (fr.max() - fr.min()) / max(tt.max() - tt.min(), 1e-6)
+        if 20.0 <= dfps <= 120.0:
+            fps = float(dfps)
+    analytics = EV.compute_clip_analytics(pl, pks, ev, fps=fps, home_team=home, away_team=away)
+    (clip_dir / "analytics.json").write_text(json.dumps(analytics, indent=2))
+    (cdir / "analytics.json").write_text(json.dumps(analytics, indent=2))
+    return ev, analytics
 
 
 def run_render(cmd: list[str], env: dict, log_path: Path, timeout_s: float) -> tuple[int, bool]:
@@ -298,7 +314,7 @@ def main():
             continue
 
         try:
-            ev = build_events_from_cache(cdir, clip_dir)
+            ev, analytics = build_events_from_cache(cdir, clip_dir, home, away)
         except Exception as e:
             print(f"[qc] FAIL {cid} events_err={type(e).__name__}: {e}", flush=True)
             reports.append({**c, "status": "events_fail", "elapsed_s": elapsed, "n_events": 0, "err": str(e)[:200]})
@@ -306,36 +322,35 @@ def main():
 
         lines = playlog_lines(ev)
         (clip_dir / "playlog.json").write_text(json.dumps(lines, indent=2, default=str))
-        analytics = {}
-        aj = cdir / "analytics.json"
-        if aj.exists():
-            analytics = json.loads(aj.read_text())
-            shutil.copy2(aj, clip_dir / "analytics.json")
+
+        has_goal = any(str(r.get("event", "")) == "GOAL" for _, r in ev.iterrows()) if len(ev) else False
+        nhl_goal_miss = str(c.get("nhl_type", "")).lower() == "goal" and not has_goal
 
         overlay_ok = (not SKIP_RENDER) and rc == 0 and out_mp4.exists()
-        if SKIP_RENDER and rc == 0:
+        if nhl_goal_miss:
+            status = "goal_miss"
+            print(f"[qc] FAIL {cid} nhl=goal but no GOAL event in play-log", flush=True)
+        elif SKIP_RENDER and rc == 0:
             status = "ok"
         elif overlay_ok:
             status = "ok"
-        elif len(ev) >= 0 and cdir is not None and rc != 0:
-            # intentional salvage after non-zero (timeout after events written, etc.)
+        elif cdir is not None and rc != 0:
             status = "ok_salvaged"
             print(f"[qc] WARN {cid} salvaged after ec={rc} timeout={timed_out}", flush=True)
         else:
             status = "ok_no_overlay"
 
-        # stills only when overlay exists
         if out_mp4.exists():
             cap = cv2.VideoCapture(str(out_mp4))
             ofps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
             for tag, tsec in [("mid", end / fps * 0.55), ("end", max(0.0, end / fps - 0.3))]:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(tsec * ofps))
-                ok, frame = cap.read()
-                if ok:
+                ok_f, frame = cap.read()
+                if ok_f:
                     cv2.imwrite(str(clip_dir / f"still_{tag}.jpg"), frame)
             cap.release()
 
-        print(f"[qc] {status.upper()} {cid} events={len(ev)} {elapsed}s nhl={c['nhl_type']}", flush=True)
+        print(f"[qc] {status.upper()} {cid} events={len(ev)} goal={int(has_goal)} {elapsed}s nhl={c['nhl_type']}", flush=True)
         for ln in lines:
             print(f"    {ln['t']:6.2f}s  {ln['playlog']}", flush=True)
         reports.append({
@@ -343,21 +358,24 @@ def main():
             "status": status,
             "elapsed_s": elapsed,
             "n_events": int(len(ev)),
+            "has_goal": has_goal,
             "playlog": lines,
             "overlay": str(out_mp4) if out_mp4.exists() else None,
             "analytics_teams": {
                 tm: {k: analytics.get("teams", {}).get(tm, {}).get(k)
-                     for k in ("goals", "shots", "sog", "zone_entries", "zone_exits", "xG")}
+                     for k in ("goals", "shots", "sog", "fenwick", "zone_entries_carry", "zone_exits_carry", "xG")}
                 for tm in ("HOME", "AWAY")
             } if analytics else {},
         })
 
     (QC / "qc_report.json").write_text(json.dumps(reports, indent=2, default=str))
     ok = [r for r in reports if str(r.get("status", "")).startswith("ok")]
-    print(f"[qc] DONE ok={len(ok)}/{len(reports)} → {QC / 'qc_report.json'}", flush=True)
-    if len(ok) < len(reports) or len(reports) < N_CLIPS:
-        # Non-zero exit so CI fails hard unless every clip is ok
-        raise SystemExit(f"QC incomplete: ok={len(ok)}/{max(len(reports), N_CLIPS)}")
+    goal_miss = [r for r in reports if r.get("status") == "goal_miss"]
+    print(f"[qc] DONE ok={len(ok)}/{len(reports)} goal_miss={len(goal_miss)} → {QC / 'qc_report.json'}", flush=True)
+    if goal_miss or len(ok) < len(reports) or len(reports) < N_CLIPS:
+        raise SystemExit(
+            f"QC incomplete: ok={len(ok)}/{max(len(reports), N_CLIPS)} goal_miss={[r.get('clip_id') for r in goal_miss]}"
+        )
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ jobs:
           HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
           HOCKEY_QC_DIR: ${{ github.workspace }}/nhl_10k_qc
           QC_N_CLIPS: "3"
-          MAX_CLIP_SEC: "12"
+          MAX_CLIP_SEC: "20"
           QC_OUT_WIDTH: "960"
           QC_SKIP_RENDER: "1"
           CLIP_TIMEOUT_SEC: "1800"
@@ -71,15 +71,21 @@ jobs:
           ok = [r for r in rows if str(r.get("status", "")).startswith("ok")]
           print("ok", len(ok), "/", len(rows))
           for r in rows:
-              print(r.get("clip_id"), r.get("nhl_type"), r.get("status"), r.get("n_events"), r.get("elapsed_s"))
+              print(r.get("clip_id"), r.get("nhl_type"), r.get("status"), r.get("n_events"),
+                    r.get("has_goal"), r.get("elapsed_s"))
           need = int(__import__("os").environ.get("QC_N_CLIPS", "3"))
           missing_pl = []
-          for r in ok:
+          goal_miss = []
+          for r in rows:
               p = Path(f"nhl_10k_qc/{r['away']}_at_{r['home']}_{r['clip_id']}/playlog.json")
-              if not p.exists():
+              if str(r.get("status", "")).startswith("ok") and not p.exists():
                   missing_pl.append(str(p))
-          if len(ok) < need or len(rows) < need or missing_pl:
-              raise SystemExit(f"QC not 100%: ok={len(ok)}/{need} missing_playlogs={missing_pl}")
+              if str(r.get("nhl_type", "")).lower() == "goal" and not r.get("has_goal"):
+                  goal_miss.append(r.get("clip_id"))
+          if len(ok) < need or len(rows) < need or missing_pl or goal_miss:
+              raise SystemExit(
+                  f"QC not 100%: ok={len(ok)}/{need} missing_playlogs={missing_pl} goal_miss={goal_miss}"
+              )
           PY
 
       - name: Upload QC artifacts
