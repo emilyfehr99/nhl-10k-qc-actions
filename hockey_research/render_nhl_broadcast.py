@@ -1,0 +1,1312 @@
+"""Full broadcast CV pipeline + Global Fixed-Tripod PTZ-BA + Viterbi puck + micro-event & tactical actions renderer."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import subprocess
+import sys
+import warnings
+from collections import Counter
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+from ultralytics import YOLO
+
+# Ultralytics prints a WARNING line on every predict for deprecated kwargs — keep logs readable
+warnings.filterwarnings("ignore", message=".*half.*deprecated.*")
+logging.getLogger("ultralytics").setLevel(logging.ERROR)
+logging.getLogger("segmentation_processor").setLevel(logging.WARNING)
+
+HERE = Path(__file__).resolve().parent
+# Portable runs (Colab/local/Kaggle): HOCKEY_WEIGHTS_DIR points at the weights root
+# (sibling of hockey_research: yolo_ultralytics/, rfdetr/, yolo11m.pt, …).
+WEIGHTS = Path(__import__("os").environ.get("HOCKEY_WEIGHTS_DIR", str(HERE.parent))).expanduser().resolve()
+sys.path.insert(0, str(HERE))
+import events as EV  # noqa: E402
+import render_modern as RM  # noqa: E402
+import rink as RINK  # noqa: E402
+import rink_tracker as RT  # noqa: E402
+import systems as SYS  # noqa: E402
+
+
+def _iou_max(box: np.ndarray, boxes: np.ndarray) -> float:
+    if len(boxes) == 0:
+        return 0.0
+    xx1 = np.maximum(box[0], boxes[:, 0])
+    yy1 = np.maximum(box[1], boxes[:, 1])
+    xx2 = np.minimum(box[2], boxes[:, 2])
+    yy2 = np.minimum(box[3], boxes[:, 3])
+    inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+    a1 = (box[2] - box[0]) * (box[3] - box[1])
+    a2 = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    return float(np.max(inter / np.maximum(a1 + a2 - inter, 1e-6)))
+
+
+def _score_puck_candidate(gray, prev_warp_diff, next_warp_diff, px, py, raw_sc, tag, boxes, rink_mask, kick_uv, is_zoom, x_ft=np.nan, y_ft=np.nan, n_agree: int = 1):
+    h, w = gray.shape
+    cx, cy = int(round(px)), int(round(py))
+    s_res = max(1.0, w / 1280.0)
+    r_out = int(round((22 if is_zoom else 14) * s_res))
+    r_in = int(round((7 if is_zoom else 6) * s_res))
+    if cx < r_out + 2 or cx >= w - r_out - 2 or cy < r_out + 2 or cy >= h - r_out - 2:
+        return None
+    if kick_uv is not None and len(kick_uv) >= 6:
+        idx_c = int(np.argmin(np.abs(kick_uv[:, 0] - px)))
+        if py < kick_uv[idx_c, 1] + 8.0 * s_res:
+            return None
+    in_net_mouth = bool(np.isfinite(x_ft) and np.isfinite(y_ft) and abs(x_ft) >= 85.0 and abs(y_ft) <= 5.5)
+    if not in_net_mouth and rink_mask is not None and np.any(rink_mask):
+        if rink_mask[min(h - 1, max(0, cy)), min(w - 1, max(0, cx))] == 0:
+            return None
+    for x1, y1, x2, y2 in boxes:
+        bw, bh = x2 - x1, y2 - y1
+        if (x1 + 0.16 * bw < px < x2 - 0.16 * bw) and (y1 + 0.04 * bh < py < y2 - 0.12 * bh):
+            return None
+    m_vals = []
+    mr = int(round(6 * s_res))
+    if prev_warp_diff is not None:
+        m_vals.append(float(np.percentile(prev_warp_diff[max(0, cy - mr) : cy + mr + 1, max(0, cx - mr) : cx + mr + 1], 88)))
+    if next_warp_diff is not None:
+        m_vals.append(float(np.percentile(next_warp_diff[max(0, cy - mr) : cy + mr + 1, max(0, cx - mr) : cx + mr + 1], 88)))
+    mot = max(m_vals) if m_vals else 25.0
+    inner = gray[cy - r_in : cy + r_in + 1, cx - r_in : cx + r_in + 1]
+    p_dark = float(np.percentile(inner, 8))
+    ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+    rx = np.clip(np.round(cx + r_out * np.cos(ang)).astype(int), 0, w - 1)
+    ry = np.clip(np.round(cy + r_out * np.sin(ang)).astype(int), 0, h - 1)
+    ring_vals = gray[ry, rx].astype(np.float64)
+    white_frac = float(np.mean(ring_vals >= 130.0))
+    contrast = float(np.median(ring_vals)) - p_dark
+    # Bypass strict dark-dot filter for: net mouth, moving dets, OR multi-model consensus (>=2 agree)
+    # Consensus bypass recovers gaps where YOLO hits exist but ice-contrast filter killed them (e.g. 16-60, 650-664)
+    hi_conf_moving = (tag in ("ha", "pk", "pb", "v1", "hu") and raw_sc >= 0.28 and mot >= 12.0)
+    consensus = int(n_agree) >= 2
+    strong_det = raw_sc >= 0.40  # strong single-model hit (gap 16-60 had ha@0.53 filtered by ice contrast)
+    if not in_net_mouth and not hi_conf_moving and not consensus and not strong_det:
+        if p_dark > 165.0 or contrast < 20.0 or white_frac < 0.30:
+            return None
+    logo_pen = 1.9 if (mot < 10.0 and not in_net_mouth and not consensus and not strong_det) else (
+        0.75 if (mot < 18.0 and not in_net_mouth) else 0.0
+    )
+    # Data-driven tag weights from Malkin shot-window benchmark: ha highest recall, pb best airborne shot recall
+    tag_w = {"ha": 1.45, "pk": 1.10, "v1": 1.10, "pb": 1.25, "hu": 0.95}.get(tag, 0.85)
+    ice_mul = 1.0 if (white_frac >= 0.55 or hi_conf_moving or in_net_mouth or consensus or strong_det) else 0.55
+    det_term = tag_w * raw_sc * ice_mul
+    unary = det_term + 0.70 * min(1.0, mot / 28.0) + 0.25 * white_frac - logo_pen
+    if consensus:
+        unary += 0.25
+    return float(unary) if unary > 0.10 else None
+
+
+def _of_chain_H(
+    H0: np.ndarray,
+    grays: list,
+    k0: int,
+    k1: int,
+    boxes_per_k: dict,
+    frame_hw: tuple[int, int],
+) -> np.ndarray | None:
+    """Chain adjacent-frame LK OF from k0 → k1 (handles multi-frame zoom gaps; single-step OF fails)."""
+    if H0 is None or k0 == k1:
+        return H0
+    step = 1 if k1 > k0 else -1
+    H = H0
+    for k in range(k0, k1, step):
+        ka, kb = k, k + step
+        Hn = RINK.propagate_homography_optical_flow(
+            H, grays[ka], grays[kb], exclude_boxes=boxes_per_k.get(ka),
+        )
+        if Hn is None:
+            return None
+        H = Hn
+    return H if RINK.validate_homography(H, frame_hw) else None
+
+
+def _cluster_puck_dets(dets: list[tuple], radius_px: float = 22.0) -> list[tuple]:
+    """NMS-style multi-model clustering: merge dets within radius_px, keep max score + consensus count."""
+    if not dets:
+        return []
+    order = sorted(range(len(dets)), key=lambda i: dets[i][2], reverse=True)
+    used = [False] * len(dets)
+    out: list[tuple] = []
+    for i in order:
+        if used[i]:
+            continue
+        px, py, sc, tag = dets[i]
+        tags = {tag}
+        used[i] = True
+        for j in order:
+            if used[j]:
+                continue
+            x2, y2, s2, t2 = dets[j]
+            if (x2 - px) ** 2 + (y2 - py) ** 2 <= radius_px ** 2:
+                used[j] = True
+                tags.add(t2)
+                if s2 > sc:
+                    px, py, sc, tag = x2, y2, s2, t2
+        out.append((px, py, sc, tag, len(tags)))
+    return out
+
+
+def smooth_systems(sys_rows: list[dict], window: int = 15) -> dict[int, dict]:
+    """Temporal majority vote on tactical system labels to eliminate frame-to-frame flicker."""
+    out: dict[int, dict] = {}
+    half = window // 2
+    n = len(sys_rows)
+    for i, r in enumerate(sys_rows):
+        lo, hi = max(0, i - half), min(n, i + half + 1)
+        win = [sys_rows[j] for j in range(lo, hi) if sys_rows[j].get("def_system") not in (None, "", "INSUFFICIENT")]
+        if not win:
+            out[int(r["frame"])] = {}
+            continue
+        def_s = Counter(x["def_system"] for x in win).most_common(1)[0][0]
+        off_c = [x["off_system"] for x in win if x.get("off_system") not in (None, "", "INSUFFICIENT")]
+        off_s = Counter(off_c).most_common(1)[0][0] if off_c else ""
+        rushes = [x["rush"] for x in win if x.get("rush") not in (None, "", "NONE")]
+        rush = Counter(rushes).most_common(1)[0][0] if len(rushes) >= max(3, len(win) // 3) else "NONE"
+        strength = Counter(x.get("strength", "") for x in win if x.get("strength")).most_common(1)[0][0]
+        out[int(r["frame"])] = {
+            "def_system": def_s,
+            "off_system": off_s,
+            "rush": rush,
+            "strength": strength,
+        }
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--video", default="/tmp/nhl_goal_233.mp4")
+    ap.add_argument("--start", type=int, default=120)
+    ap.add_argument("--end", type=int, default=520)
+    ap.add_argument("--stride", type=int, default=2)
+    ap.add_argument("--home", default="NYR")
+    ap.add_argument("--away", default="SJS")
+    ap.add_argument("--cache-dir", default="/Users/emilyfehr8/CascadeProjects/weights/hockey/runs/nhl_goal_233_v9_cache")
+    ap.add_argument("--out", default="/Users/emilyfehr8/CascadeProjects/weights/hockey/runs/nhl_goal_233_custom_cv_v9_actions.mp4")
+    ap.add_argument("--out-width", type=int, default=3840, help="output width (3840 = 4K UHD)")
+    ap.add_argument("--reuse-cache", action="store_true")
+    ap.add_argument("--retrack-puck", action="store_true")
+    ap.add_argument("--skip-render", action="store_true")
+    ap.add_argument("--detect-only", action="store_true", help="Exit after saving players.csv, pucks.csv, homographies.npz, meta.json")
+    ap.add_argument("--batch-size", type=int, default=16, help="YOLO GPU batch size")
+    ap.add_argument(
+        "--fast",
+        action="store_true",
+        help="Speed path: skip COCO person fill, thinner RF/seg cadence, smaller det imgsz (≈2–3× detect)",
+    )
+    args = ap.parse_args()
+
+    cache = Path(args.cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+
+    RM.TEAM_COLORS["HOME"] = RM.NHL_TEAM_COLORS[args.home]
+    RM.TEAM_COLORS["AWAY"] = RM.NHL_TEAM_COLORS[args.away]
+    team_logos = {"HOME": RM.load_team_logo(args.home), "AWAY": RM.load_team_logo(args.away)}
+    team_names = {"HOME": args.home, "AWAY": args.away}
+
+    cap = cv2.VideoCapture(args.video)
+    fps_in = cap.get(cv2.CAP_PROP_FPS) or 59.94
+    fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps_out = fps_in / args.stride
+
+    frames_bgr, f_indices, grays = [], [], []
+    cap.set(cv2.CAP_PROP_POS_FRAMES, args.start)
+    for fidx in range(args.start, args.end):
+        if (fidx - args.start) % args.stride == 0:
+            ok, fr = cap.read()
+            if not ok:
+                break
+            frames_bgr.append(fr)
+            f_indices.append(fidx)
+            grays.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+        else:
+            if not cap.grab():
+                break
+    cap.release()
+    N = len(frames_bgr)
+
+    cache_ready = (
+        args.reuse_cache
+        and (cache / "players.csv").exists()
+        and (cache / "pucks.csv").exists()
+        and (cache / "homographies.npz").exists()
+        and (cache / "meta.json").exists()
+    )
+
+    if cache_ready:
+        pl_df = pd.read_csv(cache / "players.csv")
+        pk_df = pd.read_csv(cache / "pucks.csv")
+        npz = np.load(cache / "homographies.npz")
+        meta_j = json.loads((cache / "meta.json").read_text())
+        shots = [tuple(x) for x in meta_j["shots"]]
+        H_i2f_map = {int(f): (npz[f"H_{f}"] if f"H_{f}" in npz else None) for f in f_indices}
+        res_map = {int(k): v for k, v in meta_j["res_map"].items()}
+        print(f"LOADED CACHE from {cache}")
+    else:
+        dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        seg_w = str(WEIGHTS / "yolo_ultralytics/cvfh_segmentation.pt")
+        det_w = str(WEIGHTS / "yolo_ultralytics/HockeyAI_model_weight.pt")
+        coco_w = str(WEIGHTS / "yolo11m.pt")
+        pk_w = str(WEIGHTS / "yolo_ultralytics/puck_det_v1.pt")
+        pb_w = WEIGHTS / "trained_kaggle/puck_blade_temporal_v1.pt"
+
+        cvfh_sp = RINK.make_cvfh_processor(seg_w)
+        det_m = YOLO(det_w)
+        coco_m = None if args.fast else YOLO(coco_w)
+        pk_m = YOLO(pk_w)
+        pb_m = YOLO(str(pb_w)) if pb_w.exists() else None
+        det_imgsz = 640 if args.fast else 960
+        seg_every = 6 if args.fast else 4
+        rf_every = 8 if args.fast else 4
+        if args.fast:
+            print(f"FAST MODE: no COCO, det_imgsz={det_imgsz}, seg_every={seg_every}, rf_every={rf_every}")
+
+        cuts = [0]
+        hists = []
+        for k, fr in enumerate(frames_bgr):
+            hs = cv2.cvtColor(cv2.resize(fr, (160, 90)), cv2.COLOR_BGR2HSV)
+            hist = cv2.calcHist([hs], [0, 1], None, [16, 16], [0, 180, 0, 256])
+            cv2.normalize(hist, hist)
+            hists.append(hist)
+            if k > 0:
+                hc = float(cv2.compareHist(hists[k - 1], hist, cv2.HISTCMP_CORREL))
+                mad = float(np.mean(cv2.absdiff(grays[k], grays[k - 1])))
+                if hc < 0.80 or mad > 38.0:
+                    cuts.append(k)
+        cuts.append(N)
+        raw_shots = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
+        # Merge <= 2-frame strobe flashes BEFORE PTZ-BA so homography stays continuous across camera flashes!
+        shots = []
+        idx_s = 0
+        while idx_s < len(raw_shots):
+            sa, sb = raw_shots[idx_s]
+            while idx_s + 2 < len(raw_shots):
+                fa, fb = raw_shots[idx_s + 1]
+                na, nb = raw_shots[idx_s + 2]
+                if (fb - fa) <= 2 and float(cv2.compareHist(hists[max(0, sb - 1)], hists[na], cv2.HISTCMP_CORREL)) >= 0.72:
+                    sb = nb
+                    idx_s += 2
+                else:
+                    break
+            shots.append((sa, sb))
+            idx_s += 1
+
+        seg_cache, kick_cache, p_boxes_per_k, raw_players_per_k, raw_puck_dets = {}, {}, {}, {}, {}
+        next_synthetic_tid = 500
+        bs = max(1, int(args.batch_size)) if dev.startswith("cuda") else max(1, min(16 if args.fast else 8, int(args.batch_size)))
+
+        # Batched primary YOLO inference across all N frames (3-5x faster than batch=1 GPU loop)
+        det_results = []
+        for b0 in range(0, N, bs):
+            det_results.extend(
+                det_m.predict(
+                    frames_bgr[b0 : b0 + bs], classes=[3, 4, 5, 6], conf=0.10,
+                    imgsz=det_imgsz, device=dev, verbose=False,
+                )
+            )
+
+        pk_eligible_ks: list[int] = []
+        for s_idx, (sa, sb) in enumerate(shots):
+            is_short_shot = (sb - sa) < 8
+
+            for k in range(sa, sb):
+                fidx = f_indices[k]
+                fr = frames_bgr[k]
+                t_sec = fidx / fps_in
+
+                # Direct predict (no 2D ByteTrack overhead — rink_tracker.py handles world-space tracking!)
+                tr = det_results[k]
+                all_b = tr.boxes.xyxy.cpu().numpy() if (tr.boxes is not None and len(tr.boxes)) else np.zeros((0, 4))
+                all_c = tr.boxes.cls.cpu().numpy().astype(int) if (tr.boxes is not None and len(tr.boxes)) else np.zeros((0,), int)
+                all_s = tr.boxes.conf.cpu().numpy() if (tr.boxes is not None and len(tr.boxes)) else np.zeros((0,), float)
+                all_i = np.array([next_synthetic_tid + j for j in range(len(all_b))], int)
+                next_synthetic_tid += len(all_b)
+
+                p_mask = (all_c != 5) & (all_s >= 0.35)
+                boxes, clss, ids = all_b[p_mask], all_c[p_mask], all_i[p_mask]
+
+                dets = []
+                for box, sc in zip(all_b[all_c == 5], all_s[all_c == 5]):
+                    dets.append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), "ha"))
+
+                if coco_m is not None and not is_short_shot and not args.skip_render and not args.detect_only:
+                    med_bh = float(np.median(boxes[:, 3] - boxes[:, 1])) if len(boxes) else 0.0
+                    if (0 < len(boxes) < 5) or med_bh > 0.26 * fh:
+                        cr = coco_m.predict(fr, classes=[0], conf=0.40, imgsz=640, device=dev, verbose=False)[0]
+                        if cr.boxes is not None and len(cr.boxes):
+                            extra_b, extra_c, extra_i = [], [], []
+                            for cb in cr.boxes.xyxy.cpu().numpy():
+                                bh = cb[3] - cb[1]
+                                if cb[3] > 0.42 * fh and bh > 0.18 * fh and _iou_max(cb, boxes) < 0.40:
+                                    extra_b.append(cb)
+                                    extra_c.append(4)
+                                    matched_id = None
+                                    if k > sa and (k - 1) in raw_players_per_k and raw_players_per_k[k - 1]:
+                                        prev_ps = raw_players_per_k[k - 1]
+                                        pb_arr = np.array([[p["x1"], p["y1"], p["x2"], p["y2"]] for p in prev_ps])
+                                        ious = [_iou_max(cb, pb_arr[j : j + 1]) for j in range(len(prev_ps))]
+                                        bj = int(np.argmax(ious))
+                                        if ious[bj] > 0.30:
+                                            matched_id = prev_ps[bj]["track_id"] - s_idx * 1000
+                                    if matched_id is None:
+                                        next_synthetic_tid += 1
+                                        matched_id = next_synthetic_tid
+                                    extra_i.append(matched_id)
+                            if extra_b:
+                                boxes = np.vstack([boxes, np.array(extra_b)]) if len(boxes) else np.array(extra_b)
+                                clss = np.concatenate([clss, np.array(extra_c, int)])
+                                ids = np.concatenate([ids, np.array(extra_i, int)])
+
+                p_boxes_per_k[k] = boxes
+                prows = []
+                for idx_b, ((x1, y1, x2, y2), c, tid) in enumerate(zip(boxes, clss, ids)):
+                    others = np.delete(boxes, idx_b, axis=0) if len(boxes) > 1 else np.zeros((0, 4))
+                    max_ov = _iou_max(np.array([x1, y1, x2, y2]), others)
+                    fx_px = 0.5 * (x1 + x2)
+                    fy_px = y2 - 0.04 * (y2 - y1)
+                    # Tight inner torso core (avoids white ice edges & shoulder pads)
+                    tx1, tx2 = int(max(0, x1 + 0.30 * (x2 - x1))), int(min(fw, x1 + 0.70 * (x2 - x1)))
+                    ty1, ty2 = int(max(0, y1 + 0.22 * (y2 - y1))), int(min(fh, y1 + 0.48 * (y2 - y1)))
+                    crop = fr[ty1:ty2, tx1:tx2]
+                    if crop.size >= 9:
+                        lab_px = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+                        hsv_px = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV).reshape(-1, 3)
+                        # Drop pure-ice background fringes if >=30% non-ice pixels exist
+                        non_ice = ~((hsv_px[:, 1] < 20) & (hsv_px[:, 2] > 205))
+                        use_px = lab_px[non_ice] if np.mean(non_ice) >= 0.30 else lab_px
+                        lab = np.median(use_px, axis=0)
+                    else:
+                        lab = np.array([128.0, 128.0, 128.0], dtype=np.float32)
+                    prows.append({
+                        "frame": fidx, "t": t_sec, "track_id": int(tid) + s_idx * 1000, "role_cid": int(c),
+                        "shot_idx": int(s_idx),
+                        "x1": float(x1), "y1": float(y1), "x2": float(x2), "y2": float(y2),
+                        "foot_x_px": float(fx_px), "foot_y_px": float(fy_px),
+                        "L": float(lab[0]), "a": float(lab[1]), "b_lab": float(lab[2]),
+                        "max_iou": float(max_ov),
+                    })
+                raw_players_per_k[k] = prows
+                raw_puck_dets[k] = dets
+                if not is_short_shot and len(boxes) >= 2:
+                    pk_eligible_ks.append(k)
+
+                kick_cache[k] = RINK.extract_yellow_kickplate(fr, n_cols=28) if not is_short_shot else np.zeros((0, 2))
+                if not is_short_shot and ((k - sa) % seg_every == 0 or k == sa or k == sb - 1):
+                    seg_cache[k] = cvfh_sp.process_frame(fr)
+
+        # Batched secondary puck models across eligible frames (puck_det_v1 + puck_blade_temporal)
+        # BUGFIX: was loading puck_blade_temporal but querying classes=[0] (stick_blade, not puck!)
+        for b0 in range(0, len(pk_eligible_ks), bs):
+            b_ks = pk_eligible_ks[b0 : b0 + bs]
+            b_imgs = [frames_bgr[k] for k in b_ks]
+            b_prs = pk_m.predict(b_imgs, classes=[0], conf=0.12, imgsz=960, device=dev, verbose=False)
+            for k, pr in zip(b_ks, b_prs):
+                if pr.boxes is not None and len(pr.boxes):
+                    for box, sc in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy()):
+                        raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), "v1"))
+            if pb_m is not None:
+                b_pbs = pb_m.predict(b_imgs, classes=[1], conf=0.05, imgsz=1280, device=dev, verbose=False)
+                for k, pr in zip(b_ks, b_pbs):
+                    if pr.boxes is not None and len(pr.boxes):
+                        for box, sc in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy()):
+                            raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), "pb"))
+
+        # Track-level skater-only team classification in luminance-weighted Lab space [2.2*L, a, b]
+        # Fit strictly on isolated skaters (role_cid == 4, excluding goalies & refs!) from live Shot 0
+        iso_sk = [p for k in range(N) for p in raw_players_per_k[k] if p["role_cid"] == 4 and p["max_iou"] < 0.08 and p.get("shot_idx", 0) == 0]
+        if len(iso_sk) < 20:
+            iso_sk = [p for k in range(N) for p in raw_players_per_k[k] if p["role_cid"] == 4 and p["max_iou"] < 0.08]
+        sk_pts = np.array([[2.2 * p["L"], p["a"], p["b_lab"]] for p in iso_sk], dtype=np.float32)
+        _, _, centers = cv2.kmeans(sk_pts, 2, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.1), 8, cv2.KMEANS_PP_CENTERS)
+        home_c, away_c = centers[int(np.argmin(centers[:, 0]))], centers[int(np.argmax(centers[:, 0]))]
+        L_mid = 0.5 * (float(home_c[0]) + float(away_c[0])) / 2.2
+        L_sep = abs(float(away_c[0]) - float(home_c[0])) / 2.2
+        amb = 0.35 * max(L_sep, 1.0)
+
+        track_labs_iso, track_labs_all, track_roles = {}, {}, {}
+        for k in range(N):
+            for p in raw_players_per_k[k]:
+                tid = p["track_id"]
+                track_roles.setdefault(tid, []).append(p["role_cid"])
+                v = [2.2 * p["L"], p["a"], p["b_lab"]]
+                track_labs_all.setdefault(tid, []).append(v)
+                if p["max_iou"] < 0.08:
+                    track_labs_iso.setdefault(tid, []).append(v)
+
+        track_team = {}
+        track_L_med: dict[int, float] = {}
+        for tid, labs_all in track_labs_all.items():
+            if np.mean([r == 6 for r in track_roles[tid]]) > 0.5:
+                track_team[tid] = "REF"
+            else:
+                med_v = np.median(np.array(track_labs_iso.get(tid) or labs_all, dtype=np.float32), axis=0)
+                L_med = float(med_v[0]) / 2.2
+                a_med = float(med_v[1])
+                track_L_med[tid] = L_med
+                # Hard L gate outside mid band; in-band use L+a score (avoid L-weighted Euclidean bias)
+                if L_sep >= 12.0 and abs(L_med - L_mid) >= amb:
+                    track_team[tid] = "HOME" if L_med < L_mid else "AWAY"
+                else:
+                    a_mid = 0.5 * (float(home_c[1]) + float(away_c[1]))
+                    L_score = (L_mid - L_med) / max(amb, 1e-3)
+                    if float(home_c[1]) > float(away_c[1]) + 3.0:
+                        a_score = (a_med - a_mid) / 8.0
+                        track_team[tid] = "HOME" if (L_score + 0.85 * a_score) >= 0.0 else "AWAY"
+                    else:
+                        track_team[tid] = "HOME" if L_score >= 0.0 else "AWAY"
+
+        # RF-DETR numbers-and-team-v4 as free Lab prior (cls 2=AWAY, 3=HOME). Subsample frames for speed.
+        # Persist rf_team so rink_tracker.reclassify_teams_by_lab does not wipe mid-Lab RF wins.
+        rf_votes: dict[int, Counter] = {}
+        rf_team_by_tid: dict[int, str] = {}
+        team_w = WEIGHTS / "rfdetr/numbers-and-team-v4.pt"
+        if team_w.exists():
+            try:
+                from rfdetr import RFDETRNano
+                team_m = RFDETRNano(pretrain_weights=str(team_w), resolution=640)
+                rf_ks = [k for k in range(0, N, rf_every) if raw_players_per_k.get(k)]
+                n_rf = 0
+                for k in rf_ks:
+                    ps = [p for p in raw_players_per_k[k] if p["role_cid"] != 6]
+                    if len(ps) < 2:
+                        continue
+                    boxes = np.array([[p["x1"], p["y1"], p["x2"], p["y2"]] for p in ps], dtype=np.float32)
+                    rgb = cv2.cvtColor(frames_bgr[k], cv2.COLOR_BGR2RGB)
+                    rd = team_m.predict(rgb, threshold=0.35)
+                    xyxy = getattr(rd, "xyxy", None)
+                    if xyxy is None or len(xyxy) == 0:
+                        continue
+                    tb = np.asarray(rd.xyxy, dtype=np.float32)
+                    tc = np.asarray(rd.class_id, dtype=int)
+                    ts = np.asarray(rd.confidence, dtype=np.float32)
+                    # Prefer class_name when present; else DETR 1-index (2=away, 3=home) for this checkpoint
+                    cnames = None
+                    if getattr(rd, "data", None) is not None and "class_name" in rd.data:
+                        cnames = np.asarray(rd.data["class_name"])
+
+                    def _rf_tm(j: int) -> str | None:
+                        if cnames is not None:
+                            n = str(cnames[j]).lower()
+                            if n == "away":
+                                return "AWAY"
+                            if n == "home":
+                                return "HOME"
+                            return None
+                        cid = int(tc[j])
+                        if cid == 2:
+                            return "AWAY"
+                        if cid == 3:
+                            return "HOME"
+                        return None
+
+                    for i, p in enumerate(ps):
+                        best_j, best_sc, best_tm = -1, 0.0, None
+                        for j in range(len(tb)):
+                            tm = _rf_tm(j)
+                            if tm is None:
+                                continue
+                            iou = _iou_max(boxes[i], tb[j : j + 1])
+                            if iou < 0.35:
+                                continue
+                            sc = float(iou * ts[j])
+                            if sc > best_sc:
+                                best_sc, best_j, best_tm = sc, j, tm
+                        if best_j >= 0 and best_tm:
+                            rf_votes.setdefault(int(p["track_id"]), Counter())[best_tm] += 1
+                            n_rf += 1
+                # Fuse: RF wins on mid-Lab ambiguity or when RF margin is decisive
+                n_flip = 0
+                for tid, votes in rf_votes.items():
+                    if tid not in track_team or track_team[tid] == "REF":
+                        continue
+                    tot = sum(votes.values())
+                    if tot < 2:
+                        continue
+                    rf_tm, rf_n = votes.most_common(1)[0]
+                    margin = rf_n / tot
+                    if margin < 0.60:
+                        continue
+                    rf_team_by_tid[tid] = rf_tm
+                    L_med = track_L_med.get(tid, L_mid)
+                    lab_amb = abs(L_med - L_mid) < amb
+                    if rf_tm != track_team[tid] and (lab_amb or margin >= 0.67):
+                        track_team[tid] = rf_tm
+                        n_flip += 1
+                print(f"RF-DETR TEAM PRIOR: votes_on={n_rf} tracks={len(rf_votes)} priors={len(rf_team_by_tid)} flipped={n_flip}")
+            except Exception as e:
+                print(f"RF-DETR TEAM PRIOR skipped: {e}")
+
+        for k in range(N):
+            for p in raw_players_per_k[k]:
+                p["team"] = "REF" if p["role_cid"] == 6 else track_team[p["track_id"]]
+                rf_tm = rf_team_by_tid.get(int(p["track_id"]))
+                if rf_tm:
+                    p["rf_team"] = rf_tm
+
+        # Global Fixed-Tripod PTZ Camera Bundle Adjustment per shot
+        H_i2f_map, res_map, rink_mask_per_k = {}, {}, {}
+        shot0_tripod = None
+
+        def _best_raw_puck_px(k_idx: int):
+            dets = raw_puck_dets.get(k_idx, [])
+            ha = [d for d in dets if d[3] == "ha" and d[1] > 0.30 * fh]
+            if ha:
+                b = max(ha, key=lambda d: d[2])
+                return (b[0], b[1])
+            if dets:
+                b = max(dets, key=lambda d: d[2])
+                return (b[0], b[1])
+            return None
+
+        for s_idx, (sa, sb) in enumerate(shots):
+            L_shot = sb - sa
+            if L_shot < 8:
+                for i in range(L_shot):
+                    fidx = f_indices[sa + i]
+                    H_i2f_map[fidx] = None
+                    res_map[fidx] = None
+                continue
+            s_grays = grays[sa:sb]
+            s_kicks = [kick_cache[k] for k in range(sa, sb)]
+            s_boxes = [p_boxes_per_k[k] for k in range(sa, sb)]
+            s_masks, s_feats = {}, {}
+            last_rm = None
+            ema_rm: np.ndarray | None = None  # temporal rink-mask EMA (free, kills seg flicker)
+            for i in range(L_shot):
+                k = sa + i
+                if k in seg_cache:
+                    s_masks[i] = seg_cache[k].get("raw_masks") or {}
+                    s_feats[i] = seg_cache[k].get("features") or {}
+                    if "Rink" in s_masks[i] and np.any(s_masks[i]["Rink"]):
+                        raw_m = s_masks[i]["Rink"]
+                        m = (raw_m > 0).astype(np.float32) if raw_m.dtype != np.float32 else raw_m.astype(np.float32)
+                        ema_rm = m if ema_rm is None else (0.65 * ema_rm + 0.35 * m)
+                        last_rm = (ema_rm >= 0.40).astype(np.uint8)
+                        # EMA hard-mask into BA + puck gating (kills CVFH flicker)
+                        s_masks[i] = dict(s_masks[i])
+                        s_masks[i]["Rink"] = last_rm
+                elif ema_rm is not None:
+                    last_rm = (ema_rm >= 0.40).astype(np.uint8)
+                    # decay toward empty so stale zoom masks don't linger forever
+                    ema_rm *= 0.92
+                rink_mask_per_k[k] = last_rm
+
+            H_init_shot, anchor_pts_t0, init_tripod = None, None, None
+            f_bounds = (700.0, 7500.0)
+
+            if s_idx > 0 and sa > 0:
+                prev_k = sa - 1
+                prev_H = H_i2f_map.get(f_indices[prev_k])
+                if prev_H is not None:
+                    prev_ps = []
+                    for p in raw_players_per_k[prev_k]:
+                        pt = RINK.image_to_feet(prev_H, np.array([[p["foot_x_px"], p["foot_y_px"]]]))[0]
+                        prev_ps.append(p | {"foot_x_ft": float(pt[0]), "foot_y_ft": float(pt[1])})
+                    p_prev_px = _best_raw_puck_px(prev_k)
+                    prev_puck_ft = tuple(RINK.image_to_feet(prev_H, np.array([p_prev_px]))[0]) if p_prev_px is not None else None
+                    curr_puck_px = _best_raw_puck_px(sa)
+                    H_cut = RINK.transfer_homography_across_cut(
+                        prev_ps, raw_players_per_k[sa], prev_puck_ft, curr_puck_px, (fh, fw),
+                        prev_H=prev_H, curr_raw_masks=s_masks.get(0), curr_kickplate_uv=s_kicks[0],
+                    )
+                    # Zoom/cut OF fallback when player-match transfer fails (keeps H continuous, not None)
+                    if H_cut is None:
+                        H_cut = _of_chain_H(prev_H, grays, prev_k, sa, p_boxes_per_k, (fh, fw))
+                        if H_cut is not None:
+                            print(f"SHOT {s_idx} CUT OF-H: propagated from shot {s_idx - 1}")
+                    if H_cut is not None:
+                        H_init_shot = [H_cut] + [None] * (L_shot - 1)
+                        anchor_pts_t0 = []
+                        if prev_puck_ft is not None and curr_puck_px is not None:
+                            anchor_pts_t0.append((curr_puck_px[0], curr_puck_px[1], prev_puck_ft[0], prev_puck_ft[1]))
+                        ref_x = prev_puck_ft[0] if prev_puck_ft else -68.0
+                        ref_y = prev_puck_ft[1] if prev_puck_ft else -22.0
+                        for team in ("HOME", "AWAY"):
+                            pp = sorted([p for p in prev_ps if p.get("team") == team], key=lambda p: np.hypot(p["foot_x_ft"] - ref_x, p["foot_y_ft"] - ref_y))
+                            cp = sorted([p for p in raw_players_per_k[sa] if p.get("team") == team], key=lambda p: p["foot_x_px"])
+                            pp_sel = sorted(pp[: len(cp)], key=lambda p: p["foot_x_ft"])
+                            for a, b in zip(cp, pp_sel):
+                                anchor_pts_t0.append((float(a["foot_x_px"]), float(a["foot_y_px"]), float(b["foot_x_ft"]), float(b["foot_y_ft"])))
+                        init_tripod = shot0_tripod
+                        f_bounds = (2500.0, 18000.0)
+                    else:
+                        f_bounds = (700.0, 12000.0)
+
+            H_ba, res_ba, meta = RINK.solve_shot_ptz_bundle_adjustment(
+                s_grays, s_kicks, s_masks, s_feats,
+                exclude_boxes_list=s_boxes, H_init_list=H_init_shot,
+                anchor_pts_t0=anchor_pts_t0, init_tripod=init_tripod, f_bounds=f_bounds,
+            )
+            print(f"SHOT {s_idx} PTZ-BA: {meta}")
+            if s_idx == 0 and meta.get("ok"):
+                shot0_tripod = meta["tripod"]
+
+            for i in range(L_shot):
+                fidx = f_indices[sa + i]
+                H_i2f_map[fidx] = H_ba[i] if RINK.validate_homography(H_ba[i], (fh, fw)) else None
+                res_map[fidx] = float(res_ba[i]) if (res_ba[i] is not None and np.isfinite(res_ba[i])) else None
+
+            # Fill any isolated invalid frames inside a calibrated shot by interpolating neighboring valid Hs
+            valid_i = [i for i in range(L_shot) if H_i2f_map.get(f_indices[sa + i]) is not None]
+            if valid_i and len(valid_i) < L_shot:
+                for i in range(L_shot):
+                    fidx = f_indices[sa + i]
+                    if H_i2f_map.get(fidx) is not None:
+                        continue
+                    # Nearest left & right calibrated frames in the same shot
+                    left = [v for v in valid_i if v < i]
+                    right = [v for v in valid_i if v > i]
+                    H_fill = None
+                    if left and right and (right[0] - left[-1]) <= 12:
+                        a, b = left[-1], right[0]
+                        w = (i - a) / float(b - a)
+                        Ha = H_i2f_map[f_indices[sa + a]]
+                        Hb = H_i2f_map[f_indices[sa + b]]
+                        Ha = Ha / (Ha[2, 2] if abs(Ha[2, 2]) > 1e-9 else 1.0)
+                        Hb = Hb / (Hb[2, 2] if abs(Hb[2, 2]) > 1e-9 else 1.0)
+                        cand = (1.0 - w) * Ha + w * Hb
+                        if RINK.validate_homography(cand, (fh, fw)):
+                            H_fill = cand
+                    # Optical-flow chain from nearest calibrated neighbor (adjacent steps only)
+                    elif left and (i - left[-1]) <= 24:
+                        k_prev = sa + left[-1]
+                        k_cur = sa + i
+                        H_prev = H_i2f_map[f_indices[k_prev]]
+                        H_of = _of_chain_H(H_prev, grays, k_prev, k_cur, p_boxes_per_k, (fh, fw))
+                        if H_of is not None:
+                            H_fill = H_of
+                        elif (i - left[-1]) <= 12:
+                            H_fill = H_prev.copy()
+                    elif right and (right[0] - i) <= 12:
+                        H_fill = H_i2f_map[f_indices[sa + right[0]]].copy()
+                    if H_fill is not None:
+                        H_i2f_map[fidx] = H_fill
+                        # Synthetic fill marker (>=1.95); excluded from replay med_res
+                        res_map[fidx] = 2.0
+
+            # Forward OF chain for any remaining holes (sequential adjacent propagate)
+            n_of = 0
+            for i in range(1, L_shot):
+                fidx = f_indices[sa + i]
+                if H_i2f_map.get(fidx) is not None:
+                    continue
+                prev_f = f_indices[sa + i - 1]
+                H_prev = H_i2f_map.get(prev_f)
+                if H_prev is None:
+                    continue
+                H_of = _of_chain_H(H_prev, grays, sa + i - 1, sa + i, p_boxes_per_k, (fh, fw))
+                if H_of is not None:
+                    H_i2f_map[fidx] = H_of
+                    res_map[fidx] = 2.15
+                    n_of += 1
+            if n_of:
+                print(f"SHOT {s_idx} OF-H PROPAGATE: filled {n_of} frames")
+
+        # Bridge short strobe-flash shots (<8 frames) that sit between two calibrated shots
+        for s_idx, (sa, sb) in enumerate(shots):
+            if (sb - sa) >= 8:
+                continue
+            prev_H = H_i2f_map.get(f_indices[sa - 1]) if sa > 0 else None
+            next_H = H_i2f_map.get(f_indices[sb]) if sb < len(f_indices) else None
+            # Prefer OF from previous calibrated frame over raw copy
+            H_br = None
+            if prev_H is not None and sa > 0:
+                H_br = _of_chain_H(prev_H, grays, sa - 1, sa, p_boxes_per_k, (fh, fw))
+            if H_br is None:
+                H_br = prev_H if prev_H is not None else next_H
+            if H_br is not None:
+                for i in range(sa, sb):
+                    fidx = f_indices[i]
+                    if H_i2f_map.get(fidx) is None:
+                        if i > sa and H_i2f_map.get(f_indices[i - 1]) is not None:
+                            H_step = _of_chain_H(
+                                H_i2f_map[f_indices[i - 1]], grays, i - 1, i, p_boxes_per_k, (fh, fw),
+                            )
+                            cand = H_step if H_step is not None else H_i2f_map[f_indices[i - 1]].copy()
+                            H_i2f_map[fidx] = cand if RINK.validate_homography(cand, (fh, fw)) else H_i2f_map[f_indices[i - 1]].copy()
+                        else:
+                            H_i2f_map[fidx] = H_br.copy()
+                        res_map[fidx] = 2.2
+
+        # Viterbi puck tracker
+        puck_dfs = []
+        for s_idx, (sa, sb) in enumerate(shots):
+            # First-principles zoom: FOV width from H (TV zoom shows ~40-55ft; wide ~90-120ft).
+            # Fallback to shot-index heuristic only when no H exists.
+            fov_ft = []
+            for k in range(sa, sb):
+                H_k = H_i2f_map.get(f_indices[k])
+                if H_k is None:
+                    continue
+                try:
+                    corners = RINK.image_to_feet(H_k, np.array([[0.0, 0.55 * fh], [fw - 1.0, 0.55 * fh]], dtype=np.float64))
+                    fov_ft.append(float(abs(corners[1, 0] - corners[0, 0])))
+                except Exception:
+                    pass
+            med_fov = float(np.median(fov_ft)) if fov_ft else (45.0 if s_idx > 0 else 95.0)
+            is_zoom = med_fov < 62.0
+            prev_diff_map, next_diff_map = {}, {}
+            for k in range(sa, sb):
+                H_cur = H_i2f_map.get(f_indices[k])
+                if H_cur is None:
+                    continue
+                H_cur_inv = np.linalg.inv(H_cur)
+                if k > sa and H_i2f_map.get(f_indices[k - 1]) is not None:
+                    H_p2c = H_cur_inv @ H_i2f_map[f_indices[k - 1]]
+                    wp = cv2.warpPerspective(grays[k - 1], H_p2c, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    prev_diff_map[k] = cv2.absdiff(grays[k], wp)
+                if k < sb - 1 and H_i2f_map.get(f_indices[k + 1]) is not None:
+                    H_n2c = H_cur_inv @ H_i2f_map[f_indices[k + 1]]
+                    wn = cv2.warpPerspective(grays[k + 1], H_n2c, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    next_diff_map[k] = cv2.absdiff(grays[k], wn)
+
+            cand_rows = []
+            shot_fidx = [f_indices[k] for k in range(sa, sb)]
+            # Scale NMS radius with FOV (tighter on zoom where puck is larger in px)
+            nms_r = 28.0 if is_zoom else 22.0
+            for k in range(sa, sb):
+                fidx = f_indices[k]
+                H_cur = H_i2f_map.get(fidx)
+                for px, py, sc, tag, n_agree in _cluster_puck_dets(raw_puck_dets.get(k, []), radius_px=nms_r):
+                    x_ft, y_ft = np.nan, np.nan
+                    if H_cur is not None:
+                        pt = RINK.image_to_feet(H_cur, np.array([[px, py]]))[0]
+                        if not EV._in_rink_bounds(pt[0], pt[1], margin=-0.3):
+                            continue
+                        x_ft, y_ft = float(pt[0]), float(pt[1])
+                    u_sc = _score_puck_candidate(
+                        grays[k], prev_diff_map.get(k), next_diff_map.get(k),
+                        px, py, sc, tag, p_boxes_per_k[k], rink_mask_per_k.get(k), kick_cache.get(k), is_zoom,
+                        x_ft=x_ft, y_ft=y_ft, n_agree=n_agree,
+                    )
+                    if u_sc is None:
+                        continue
+                    if n_agree >= 2:
+                        u_sc += 0.40 * (n_agree - 1)
+                        sc = min(0.99, sc + 0.18 * (n_agree - 1))
+                    cand_rows.append({"frame": fidx, "px": px, "py": py, "x_ft": x_ft, "y_ft": y_ft, "score": sc, "unary": u_sc})
+
+            puck_dfs.append(RM.track_puck_viterbi(pd.DataFrame(cand_rows), shot_fidx, H_i2f_map, fps=fps_out))
+
+        pk_df = pd.concat(puck_dfs, ignore_index=True) if puck_dfs else pd.DataFrame(columns=["frame", "px", "py", "x_ft", "y_ft", "score"])
+        pk_df["t"] = pk_df["frame"].astype(float) / fps_in
+
+        player_rows = []
+        for k in range(N):
+            fidx = f_indices[k]
+            H_cur = H_i2f_map.get(fidx)
+            kick_uv = kick_cache.get(k)
+            for p in raw_players_per_k[k]:
+                # Drop fans/bench players above far yellow kickplate
+                if kick_uv is not None and len(kick_uv) >= 6:
+                    idx_c = int(np.argmin(np.abs(kick_uv[:, 0] - p["foot_x_px"])))
+                    if p["foot_y_px"] < kick_uv[idx_c, 1] - 6.0:
+                        continue
+                fx_ft, fy_ft = np.nan, np.nan
+                if H_cur is not None:
+                    pt = RINK.image_to_feet(H_cur, np.array([[p["foot_x_px"], p["foot_y_px"]]]))[0]
+                    if abs(pt[0]) <= 99.5 and abs(pt[1]) <= 42.2:
+                        fx_ft, fy_ft = float(pt[0]), float(pt[1])
+                    else:
+                        # Strictly drop off-ice detections (bench, stands, glass reflections)
+                        continue
+                player_rows.append(p | {"foot_x_ft": fx_ft, "foot_y_ft": fy_ft})
+
+        # Detections use per-frame synthetic IDs (predict-only, no ByteTrack), so a pre-filter by track length
+        # would delete everything. Identity + flicker rejection is handled by the rink-space tracker below.
+        pl_df = RM.smooth_players_df(pd.DataFrame(player_rows), min_track_len=1, max_gap_frames=0)
+        for idx, r in pl_df.iterrows():
+            tid = int(r["track_id"])
+            pl_df.at[idx, "team"] = "REF" if int(r["role_cid"]) == 6 else track_team.get(tid, str(r["team"]))
+            H_cur = H_i2f_map.get(int(r["frame"]))
+            if H_cur is not None and np.isfinite(r["foot_x_px"]) and np.isfinite(r["foot_y_px"]):
+                pt = RINK.image_to_feet(H_cur, np.array([[r["foot_x_px"], r["foot_y_px"]]]))[0]
+                if abs(pt[0]) <= 104 and abs(pt[1]) <= 46:
+                    pl_df.at[idx, "foot_x_ft"] = float(pt[0])
+                    pl_df.at[idx, "foot_y_ft"] = float(pt[1])
+            else:
+                pl_df.at[idx, "foot_x_ft"] = np.nan
+                pl_df.at[idx, "foot_y_ft"] = np.nan
+
+        pl_df.to_csv(cache / "players.csv", index=False)
+        if len(pk_df):
+            if "t" not in pk_df.columns:
+                pk_df["t"] = pk_df["frame"].astype(float) / fps_in
+            pk_df = EV.sanitize_puck_tracks(pk_df, pl_df)
+        pk_df.to_csv(cache / "pucks.csv", index=False)
+        np.savez(cache / "homographies.npz", **{f"H_{f}": H for f, H in H_i2f_map.items() if H is not None})
+        (cache / "meta.json").write_text(json.dumps({"shots": shots, "res_map": {str(k): v for k, v in res_map.items()}}))
+
+    # Ensure timestamp column on pucks
+    if "t" not in pk_df.columns:
+        pk_df["t"] = pk_df["frame"].astype(float) / fps_in
+
+    # Optional fast 1280px puck re-track on calibrated frames (reuses players, homographies & sticks!)
+    if args.retrack_puck and cache_ready:
+        # torch/YOLO imported at module scope — local re-import causes UnboundLocalError on fresh (non-cache) runs
+        dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        # Pareto-optimal 3-model ensemble (4th model hockey_unified_v1 measured: +0 accuracy, +1.8x latency)
+        m_ha = YOLO(str(WEIGHTS / "yolo_ultralytics/HockeyAI_model_weight.pt"))
+        m_pk = YOLO(str(WEIGHTS / "yolo_ultralytics/puck_det_v1.pt"))
+        pb_path = WEIGHTS / "trained_kaggle/puck_blade_temporal_v1.pt"
+        m_pb = YOLO(str(pb_path)) if pb_path.exists() else None
+        c_w = 1280.0 if (len(pl_df) and float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
+        c_h = round(fh * (c_w / fw)) if c_w != float(fw) else float(fh)
+        sx_h, sy_h = c_w / fw, c_h / fh  # maps video pixels -> H_i2f space
+        grays_rt = [cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY) for fr in frames_bgr]
+        puck_dfs_rt = []
+        for s_idx, (sa, sb) in enumerate(shots):
+            if (sb - sa) < 8:
+                continue
+            cal_ks = [k for k in range(sa, sb) if H_i2f_map.get(f_indices[k]) is not None]
+            if len(cal_ks) < 4:
+                continue
+            # Camera-compensated frame diffs in video pixel space
+            S_v2h = np.diag([sx_h, sy_h, 1.0])
+            S_h2v = np.diag([1.0 / sx_h, 1.0 / sy_h, 1.0])
+            prev_diff_m, next_diff_m = {}, {}
+            for k in cal_ks:
+                H_cur_v = H_i2f_map[f_indices[k]] @ S_v2h
+                H_cur_v_inv = np.linalg.inv(H_cur_v)
+                if k > sa and H_i2f_map.get(f_indices[k - 1]) is not None:
+                    H_p2c = H_cur_v_inv @ (H_i2f_map[f_indices[k - 1]] @ S_v2h)
+                    wp = cv2.warpPerspective(grays_rt[k - 1], H_p2c, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    prev_diff_m[k] = cv2.absdiff(grays_rt[k], wp)
+                if k < sb - 1 and H_i2f_map.get(f_indices[k + 1]) is not None:
+                    H_n2c = H_cur_v_inv @ (H_i2f_map[f_indices[k + 1]] @ S_v2h)
+                    wn = cv2.warpPerspective(grays_rt[k + 1], H_n2c, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    next_diff_m[k] = cv2.absdiff(grays_rt[k], wn)
+            cand_rows_rt = []
+            for k in cal_ks:
+                fidx = f_indices[k]
+                H_cur = H_i2f_map[fidx]
+                pf_k = pl_df[pl_df["frame"] == fidx]
+                p_boxes_v = [[r.x1 / sx_h, r.y1 / sy_h, r.x2 / sx_h, r.y2 / sy_h] for _, r in pf_k.iterrows()]
+                r_ha = m_ha.predict(frames_bgr[k], imgsz=1280, conf=0.10, classes=[5], device=dev, verbose=False)[0]
+                r_pk = m_pk.predict(frames_bgr[k], imgsz=960, conf=0.12, device=dev, verbose=False)[0]
+                model_pairs = [("ha", r_ha), ("pk", r_pk)]
+                if m_pb is not None:
+                    # Lower conf (0.05) for pb: measured best airborne-shot recall; weak dets rescued by consensus + Viterbi
+                    r_pb = m_pb.predict(frames_bgr[k], imgsz=1280, conf=0.05, classes=[1], device=dev, verbose=False)[0]
+                    model_pairs.append(("pb", r_pb))
+                dets_k = []
+                for tag, rr in model_pairs:
+                    if rr.boxes is not None and len(rr.boxes):
+                        for xy, cf in zip(rr.boxes.xyxy.cpu().numpy(), rr.boxes.conf.cpu().numpy()):
+                            dets_k.append((0.5 * float(xy[0] + xy[2]), 0.5 * float(xy[1] + xy[3]), float(cf), tag))
+                # Cross-model NMS: one candidate per physical location, with consensus count
+                for px_v, py_v, sc, tag, n_agree in _cluster_puck_dets(dets_k, radius_px=22.0):
+                    px_h, py_h = px_v * sx_h, py_v * sy_h
+                    pt = RINK.image_to_feet(H_cur, np.array([[px_h, py_h]]))[0]
+                    if not EV._in_rink_bounds(pt[0], pt[1], margin=-0.3):
+                        continue
+                    x_ft, y_ft = float(pt[0]), float(pt[1])
+                    u_sc = _score_puck_candidate(
+                        grays_rt[k], prev_diff_m.get(k), next_diff_m.get(k),
+                        px_v, py_v, sc, tag, p_boxes_v, None, None, s_idx > 0,
+                        x_ft=x_ft, y_ft=y_ft, n_agree=n_agree,
+                    )
+                    if u_sc is None:
+                        continue
+                    if n_agree >= 2:
+                        u_sc += 0.40 * (n_agree - 1)
+                        sc = min(0.99, sc + 0.18 * (n_agree - 1))
+                    cand_rows_rt.append({"frame": fidx, "px": px_h, "py": py_h, "x_ft": x_ft, "y_ft": y_ft, "score": sc, "unary": u_sc})
+            shot_fidx = [f_indices[k] for k in cal_ks]
+            puck_dfs_rt.append(RM.track_puck_viterbi(pd.DataFrame(cand_rows_rt), shot_fidx, H_i2f_map, fps=fps_out))
+        if puck_dfs_rt:
+            pk_df = pd.concat(puck_dfs_rt, ignore_index=True)
+            pk_df["t"] = pk_df["frame"].astype(float) / fps_in
+            pk_df = EV.sanitize_puck_tracks(pk_df, pl_df)
+            pk_df.to_csv(cache / "pucks.csv", index=False)
+            print(f"RETRACKED 1280px PUCK: {pk_df['frame'].nunique()} frames saved to {cache / 'pucks.csv'}")
+
+    if args.detect_only:
+        print(f"DETECT_ONLY_DONE: {cache}")
+        return
+
+    # Filter out off-ice players & run camera-invariant Rink-Space Team-Locked Tracker + Global Stitcher
+    # (eliminates 2D pixel ByteTrack glitches, pan-induced ID resets, and cross-team ID swaps!)
+    if len(pl_df):
+        # Pre-tracker Lab re-lock (fixes cache reuse + polluted majority-vote jersey sides)
+        before = pl_df["team"].value_counts().to_dict() if "team" in pl_df.columns else {}
+        pl_df = RT.reclassify_teams_by_lab(pl_df)
+        after = pl_df["team"].value_counts().to_dict() if "team" in pl_df.columns else {}
+        if before != after:
+            print(f"LAB PRECLASS: {before} -> {after}")
+            if not cache_ready:
+                pl_df.to_csv(cache / "players.csv", index=False)
+        on_ice = pl_df["foot_x_ft"].abs().le(99.5) & pl_df["foot_y_ft"].abs().le(42.2)
+        pl_ice = pl_df[on_ice].copy()
+        if len(pl_ice):
+            pl_df = RT.track_players_rink_space(
+                pl_ice, H_i2f_map=H_i2f_map,
+                max_miss_sec=1.0, stitch_max_gap_sec=8.0, min_track_frames=8, max_bridge_frames=30,
+            )
+            print(f"RINK-SPACE TRACKER: {pl_df['track_id'].nunique()} stable tracks (zero cross-team swaps)")
+            # Persist POST-tracking identities (players.csv stays pre-tracking for cache reuse)
+            pl_df.to_csv(cache / "players_tracked.csv", index=False)
+
+    # Run audited micro-event detector ONLY on live main-broadcast play (suppress slow-mo/zoom replay shots!)
+    ev_parts = []
+    # Merge contiguous live calibrated segments (bridging 1-2 frame strobe flashes like [0,311],[311,312],[312,449])
+    live_f_set: set[int] = set()
+    for s_idx, (sa, sb) in enumerate(shots):
+        if (sb - sa) <= 2:
+            continue
+        sf_s = {
+            f for f in f_indices[sa:sb]
+            if H_i2f_map.get(f) is not None and (res_map.get(f) is None or (np.isfinite(res_map[f]) and res_map[f] <= 2.8))
+        }
+        # First-principles replay gate: tight FOV and/or bad residual after a cut ⇒ celebration/replay
+        fov_ft = []
+        res_vals = []
+        for f in sf_s:
+            H_k = H_i2f_map.get(f)
+            if H_k is None:
+                continue
+            try:
+                corners = RINK.image_to_feet(
+                    H_k, np.array([[0.0, 0.55 * fh], [fw - 1.0, 0.55 * fh]], dtype=np.float64)
+                )
+                fov_ft.append(float(abs(corners[1, 0] - corners[0, 0])))
+            except Exception:
+                pass
+            rv = res_map.get(f)
+            # Exclude synthetic hold/OF/strobe fill markers (>=1.95) — only BA residuals for replay
+            if rv is not None and np.isfinite(rv) and float(rv) < 1.95:
+                res_vals.append(float(rv))
+        med_fov = float(np.median(fov_ft)) if fov_ft else 999.0
+        med_res = float(np.median(res_vals)) if res_vals else 0.0
+        cov = len(sf_s) / max(sb - sa, 1)
+        is_replay = (
+            (s_idx > 0 and med_fov < 58.0)
+            or (s_idx > 0 and med_res > 1.85 and med_fov < 72.0)
+            or (s_idx > 0 and cov < 0.35)
+            or (s_idx > 0 and (sb - sa) < 20 and med_fov < 70.0)
+        )
+        if is_replay:
+            print(f"REPLAY SUPPRESS shot={s_idx} fov={med_fov:.1f}ft res={med_res:.2f} cov={cov:.2f}")
+            if live_f_set:
+                break
+            continue
+        if len(sf_s) >= 6:
+            live_f_set.update(sf_s)
+        elif live_f_set:
+            # First uncalibrated cut after live play = celebration/replay boundary -> stop collecting live events!
+            break
+    if len(live_f_set) >= 6:
+        agx_live = EV.infer_segment_attack_nets(pl_df, [live_f_set])[0]
+        ev_s = EV.detect_events(
+            pl_df[pl_df["frame"].isin(live_f_set)],
+            pk_df[pk_df["frame"].isin(live_f_set)],
+            attack_gx_override=agx_live,
+        )
+        if len(ev_s):
+            ev_parts.append(ev_s)
+    events_df = pd.concat(ev_parts, ignore_index=True).sort_values(["t", "frame"]).reset_index(drop=True) if ev_parts else pd.DataFrame()
+    # Remap play-log "#track_id" → stable roster slot numbers (HOME_S03 → #3).
+    # Keep events.track_id as the real tracker id (slot collision HOME_S01/AWAY_S01 both = 1).
+    if len(events_df) and len(pl_df) and "player_id" in pl_df.columns:
+        import re as _re
+        tid_to_slot: dict[int, int] = {}
+        for tid, g in pl_df.groupby("track_id"):
+            pid = str(g["player_id"].mode().iloc[0]) if g["player_id"].notna().any() else ""
+            m = _re.search(r"(\d+)$", pid)
+            if m:
+                tid_to_slot[int(tid)] = int(m.group(1))
+        def _remap_sub(s: str) -> str:
+            if not isinstance(s, str) or "#" not in s:
+                return s
+            return _re.sub(r"#(\d+)", lambda m: f"#{tid_to_slot.get(int(m.group(1)), int(m.group(1)))}", s)
+        if "subtype" in events_df.columns:
+            events_df["subtype"] = events_df["subtype"].map(_remap_sub)
+    events_df.to_csv(cache / "events.csv", index=False)
+    print(f"MICRO-EVENTS DETECTED ({len(events_df)}):")
+    if len(events_df):
+        print(events_df.to_string(index=False))
+
+    analytics = EV.compute_clip_analytics(
+        pl_df, pk_df, events_df, fps=fps_in, home_team=args.home, away_team=args.away
+    )
+    (cache / "analytics.json").write_text(json.dumps(analytics, indent=2))
+    print("CLIP ANALYTICS:")
+    for tm in ("AWAY", "HOME"):
+        a = analytics["teams"][tm]
+        print(
+            f"  {a['label']:>4} ({tm}): xG={a['xG']:.2f} ({a['xg_share_pct']:.0f}%, {a['xg_per_shot']:.3f}/FF) | "
+            f"Shots={a['shots']} (FF={a['fenwick']} [{a['sog']}SOG/{a['shots_wide']}W], Blk={a['shots_blocked']}, HD={a['hd_shots']}/MD={a['md_shots']}/LD={a['ld_shots']}) | "
+            f"Goals={a['goals']} | Pass={a['passes_completed']} ({a['pass_completion_pct']:.0f}%, avg {a['avg_pass_len_ft']:.0f}ft, RR={a['royal_road_passes']}) | "
+            f"Exits={a['zone_exits_carry']}C/{a['zone_exits_clear']}Clr | Poss={a['possession_s']:.1f}s (OZ={a['oz_time_s']:.1f}s) | Gap={a['avg_entry_gap_ft']}ft"
+        )
+
+    # Run or load stick shaft segmentation + stick blade detection on calibrated frames
+    sticks_cache = cache / "sticks.json"
+    if args.skip_render:
+        sticks_by_frame = {}
+    elif args.reuse_cache and sticks_cache.exists():
+        sticks_by_frame = {int(k): v for k, v in json.loads(sticks_cache.read_text()).items()}
+        print(f"LOADED STICKS CACHE: {sum(len(v) for v in sticks_by_frame.values())} detections across {len(sticks_by_frame)} frames")
+    else:
+        dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        m_shaft = YOLO(str(WEIGHTS / "yolo_ultralytics/stick_shaft_seg_v1.pt"))
+        m_blade = YOLO(str(WEIGHTS / "yolo_ultralytics/stick_det_v3.pt"))
+        sticks_by_frame: dict[int, list[dict]] = {}
+        # Scale factor between current video (fw, fh) and cached players space
+        c_w = 1280.0 if (cache_ready and len(pl_df) and float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
+        c_h = round(fh * (c_w / fw)) if c_w != float(fw) else float(fh)
+        sx_p, sy_p = fw / c_w, fh / c_h
+        cal_pairs = [(fidx, fr) for fidx, fr in zip(f_indices, frames_bgr) if H_i2f_map.get(fidx) is not None]
+        bs_s = max(1, min(8, int(args.batch_size))) if dev.startswith("cuda") else max(1, min(4, int(args.batch_size)))
+        for b0 in range(0, len(cal_pairs), bs_s):
+            b_pairs = cal_pairs[b0 : b0 + bs_s]
+            b_frs = [fr for _, fr in b_pairs]
+            b_rs = m_shaft.predict(b_frs, imgsz=1280, conf=0.20, device=dev, verbose=False)
+            b_rb = m_blade.predict(b_frs, imgsz=1280, conf=0.20, device=dev, verbose=False)
+            for (fidx, _), rs, rb in zip(b_pairs, b_rs, b_rb):
+                H_i2f = H_i2f_map[fidx]
+                pf = pl_df[pl_df["frame"] == fidx]
+                p_centers = [
+                    (0.5 * (float(pr["x1"]) + float(pr["x2"])) * sx_p, float(pr["y2"]) * sy_p, str(pr.get("team", "UNK")))
+                    for _, pr in pf.iterrows()
+                ]
+
+                def _assign_team(px_v: float, py_v: float) -> str | None:
+                    pt_ft = RINK.image_to_feet(H_i2f, np.array([[px_v / sx_p, py_v / sy_p]]))[0]
+                    if abs(pt_ft[0]) > 99.5 or abs(pt_ft[1]) > 42.2:
+                        return None
+                    best_d, best_t = 1e9, "UNK"
+                    for cx_p, cy_p, tm in p_centers:
+                        d_p = math.hypot(px_v - cx_p, py_v - cy_p)
+                        if d_p < best_d:
+                            best_d, best_t = d_p, tm
+                    return best_t if best_d <= 0.14 * fw else None
+
+                items: list[dict] = []
+                if rs.masks is not None and rs.boxes is not None:
+                    for poly_xy, cf in zip(rs.masks.xy, rs.boxes.conf.cpu().numpy()):
+                        if len(poly_xy) < 3:
+                            continue
+                        bi = int(np.argmax(poly_xy[:, 1]))
+                        tm = _assign_team(float(poly_xy[bi, 0]), float(poly_xy[bi, 1]))
+                        if tm is None:
+                            continue
+                        pts_norm = [[round(float(x) / fw, 5), round(float(y) / fh, 5)] for x, y in poly_xy[::2]]
+                        items.append({"kind": "shaft", "team": tm, "score": round(float(cf), 3), "poly_n": pts_norm})
+
+                if rb.boxes is not None and len(rb.boxes):
+                    for xyxy, cf in zip(rb.boxes.xyxy.cpu().numpy(), rb.boxes.conf.cpu().numpy()):
+                        bx1, by1, bx2, by2 = [float(v) for v in xyxy]
+                        tm = _assign_team(0.5 * (bx1 + bx2), by2)
+                        if tm is None:
+                            continue
+                        items.append({
+                            "kind": "blade", "team": tm, "score": round(float(cf), 3),
+                            "box_n": [round(bx1 / fw, 5), round(by1 / fh, 5), round(bx2 / fw, 5), round(by2 / fh, 5)],
+                        })
+                if items:
+                    sticks_by_frame[int(fidx)] = items
+        sticks_cache.write_text(json.dumps({str(k): v for k, v in sticks_by_frame.items()}))
+        print(f"STICKS DETECTED: {sum(len(v) for v in sticks_by_frame.values())} shaft/blade dets across {len(sticks_by_frame)} frames")
+
+    # Temporal stick smoothing: bridge 1-2 frame shaft/blade dropouts using attached player (dx, dy) motion
+    if sticks_by_frame and len(pl_df):
+        cw_s = 1280.0 if (float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
+        ch_s = round(fh * (cw_s / fw)) if cw_s != float(fw) else float(fh)
+        pl_by_f_n: dict[int, dict[int, tuple[float, float, str]]] = {}
+        for _, pr in pl_df.iterrows():
+            pl_by_f_n.setdefault(int(pr["frame"]), {})[int(pr["track_id"])] = (
+                float(pr["foot_x_px"]) / cw_s,
+                float(pr["foot_y_px"]) / ch_s,
+                str(pr.get("team", "UNK")),
+            )
+        last_seen: dict[tuple[int, str], tuple[int, dict, float, float]] = {}  # (tid, kind) -> (idx_k, item, fx_n, fy_n)
+        for k_i, fidx in enumerate(f_indices):
+            if H_i2f_map.get(fidx) is None:
+                last_seen.clear()
+                continue
+            p_cur = pl_by_f_n.get(int(fidx), {})
+            cur_items = list(sticks_by_frame.get(int(fidx), []))
+            seen_keys: set[tuple[int, str]] = set()
+            for it in cur_items:
+                if it["kind"] == "shaft" and it.get("poly_n"):
+                    pt = max(it["poly_n"], key=lambda p: p[1])
+                    sx_n, sy_n = pt[0], pt[1]
+                elif it["kind"] == "blade" and it.get("box_n"):
+                    bx1, by1, bx2, by2 = it["box_n"]
+                    sx_n, sy_n = 0.5 * (bx1 + bx2), by2
+                else:
+                    continue
+                best_tid, best_d = -1, 0.14
+                for tid_p, (fx_n, fy_n, _) in p_cur.items():
+                    d_n = math.hypot(sx_n - fx_n, sy_n - fy_n)
+                    if d_n < best_d:
+                        best_d, best_tid = d_n, tid_p
+                if best_tid >= 0:
+                    seen_keys.add((best_tid, it["kind"]))
+                    fx_n, fy_n, _ = p_cur[best_tid]
+                    last_seen[(best_tid, it["kind"])] = (k_i, it, fx_n, fy_n)
+            # Bridge 1..2 frame dropouts by shifting previous stick by the player's foot delta (dx, dy)
+            for (tid_p, knd), (prev_k, prev_it, pfx, pfy) in list(last_seen.items()):
+                gap_k = k_i - prev_k
+                if (tid_p, knd) in seen_keys or gap_k <= 0 or gap_k > 2:
+                    continue
+                if tid_p not in p_cur:
+                    continue
+                cfx, cfy, ctm = p_cur[tid_p]
+                dx_n, dy_n = cfx - pfx, cfy - pfy
+                if knd == "shaft" and prev_it.get("poly_n"):
+                    cur_items.append({
+                        "kind": "shaft", "team": ctm, "score": prev_it["score"],
+                        "poly_n": [[round(p[0] + dx_n, 5), round(p[1] + dy_n, 5)] for p in prev_it["poly_n"]],
+                    })
+                elif knd == "blade" and prev_it.get("box_n"):
+                    bx1, by1, bx2, by2 = prev_it["box_n"]
+                    cur_items.append({
+                        "kind": "blade", "team": ctm, "score": prev_it["score"],
+                        "box_n": [round(bx1 + dx_n, 5), round(by1 + dy_n, 5), round(bx2 + dx_n, 5), round(by2 + dy_n, 5)],
+                    })
+            if cur_items:
+                sticks_by_frame[int(fidx)] = cur_items
+
+    # Run tactical systems detector + temporal smoothing
+    sys_rows = []
+    for fidx in f_indices:
+        pf = pl_df[pl_df["frame"] == fidx]
+        pkf = pk_df[pk_df["frame"] == fidx]
+        p_xy = None
+        if len(pkf):
+            p0 = pkf.sort_values("score", ascending=False).iloc[0]
+            if np.isfinite(p0.get("x_ft", np.nan)) and np.isfinite(p0.get("y_ft", np.nan)):
+                p_xy = (float(p0["x_ft"]), float(p0["y_ft"]))
+        sys_rows.append({"frame": int(fidx), **SYS.classify_frame_system(pf, p_xy)})
+    pd.DataFrame(sys_rows).to_csv(cache / "systems.csv", index=False)
+    sys_by_frame = smooth_systems(sys_rows, window=15)
+
+    n_cal = sum(1 for f in f_indices if H_i2f_map.get(f) is not None)
+    print(f"CALIBRATED: {n_cal}/{N} ({100 * n_cal / N:.1f}%) | VITERBI PUCK: {pk_df['frame'].nunique()}/{N} ({100 * pk_df['frame'].nunique() / N:.1f}%)")
+    if args.skip_render:
+        return
+
+    # Output resolution (default 4K 3840x2160): upscale source via Lanczos + render ALL vector overlays natively at 4K!
+    out_w = int(args.out_width) if args.out_width > 0 else fw
+    out_h = int(round(fh * (out_w / fw)))
+    out_h += out_h % 2
+    # Match cached coordinate space if re-rendering onto a higher-res 1080p source
+    cache_w = 1280.0 if (cache_ready and len(pl_df) and float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
+    cache_h = round(fh * (cache_w / fw)) if cache_w != float(fw) else float(fh)
+    sx_out, sy_out = out_w / cache_w, out_h / cache_h
+
+    # Pre-scale player & puck pixel coordinates for native 4K overlay rendering
+    pl_4k = pl_df.copy()
+    if (sx_out != 1.0 or sy_out != 1.0) and len(pl_4k):
+        for col in ("x1", "x2", "foot_x_px"):
+            if col in pl_4k:
+                pl_4k[col] = pl_4k[col] * sx_out
+        for col in ("y1", "y2", "foot_y_px"):
+            if col in pl_4k:
+                pl_4k[col] = pl_4k[col] * sy_out
+    pk_4k = pk_df.copy()
+    if (sx_out != 1.0 or sy_out != 1.0) and len(pk_4k):
+        pk_4k["px"] = pk_4k["px"] * sx_out
+        pk_4k["py"] = pk_4k["py"] * sy_out
+    S_up = np.diag([sx_out, sy_out, 1.0])
+
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = str(Path(args.out).with_suffix(".tmp.mp4"))
+    # Hardware-accelerated H.264 on macOS (Safari-native avc1 High Profile), atomic rename on finish
+    ff_cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{out_w}x{out_h}", "-r", f"{fps_out:.4f}", "-i", "-",
+        "-ss", f"{args.start / fps_in:.3f}", "-t", f"{(args.end - args.start) / fps_in:.3f}", "-i", args.video,
+        "-map", "0:v:0", "-map", "1:a:0?", "-shortest",
+        "-c:v", "h264_videotoolbox", "-b:v", "22M", "-maxrate", "30M", "-bufsize", "44M",
+        "-profile:v", "high", "-pix_fmt", "yuv420p", "-tag:v", "avc1",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp_out,
+    ]
+    proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    state = RM.RenderState()
+    cut_frames = {f_indices[a] for a, _ in shots[1:]}
+    empty_pl = pl_4k.iloc[0:0]
+
+    for fidx, fr in zip(f_indices, frames_bgr):
+        if fidx in cut_frames:
+            state = RM.RenderState()
+        fr_out = cv2.resize(fr, (out_w, out_h), interpolation=cv2.INTER_CUBIC) if (out_w != fw) else fr
+        H_i2f = H_i2f_map.get(fidx)
+        if H_i2f is not None:
+            H_p2i = S_up @ np.linalg.inv(H_i2f)
+            pf = pl_4k[pl_4k["frame"] == fidx]
+            pkf = pk_4k[pk_4k["frame"] == fidx] if len(pk_4k) else None
+            raw_st = sticks_by_frame.get(fidx, [])
+            st_out = []
+            blade_centers: list[tuple[float, float]] = []
+            for s in raw_st:
+                if s["kind"] == "blade":
+                    bx1, by1, bx2, by2 = s["box_n"]
+                    b_px = [bx1 * out_w, by1 * out_h, bx2 * out_w, by2 * out_h]
+                    blade_centers.append((0.5 * (b_px[0] + b_px[2]), 0.5 * (b_px[1] + b_px[3])))
+                    st_out.append({"kind": "blade", "team": s["team"], "score": s["score"], "box": b_px})
+            for s in raw_st:
+                if s["kind"] == "shaft" and len(s.get("poly_n", [])) >= 3:
+                    poly_px = np.array([[p[0] * out_w, p[1] * out_h] for p in s["poly_n"]], dtype=np.float64)
+                    # PCA rigid-rod filter: reject non-stick blobs (gloves/skates/ads with aspect < 3.5)
+                    mu = poly_px.mean(axis=0)
+                    centered = poly_px - mu
+                    cov = np.cov(centered.T) if len(poly_px) >= 4 else np.eye(2)
+                    eigvals, eigvecs = np.linalg.eigh(cov)
+                    l_min, l_max = max(float(eigvals[0]), 1e-3), max(float(eigvals[1]), 1e-3)
+                    if math.sqrt(l_max / l_min) < 3.2:
+                        continue
+                    v_dir = eigvecs[:, 1]
+                    proj = centered @ v_dir
+                    p_a = mu + float(proj.min()) * v_dir
+                    p_b = mu + float(proj.max()) * v_dir
+                    # Orient p_top (hands) -> p_bot (ice/hosel)
+                    p_top, p_bot = (p_a, p_b) if p_a[1] < p_b[1] else (p_b, p_a)
+                    # Snap shaft hosel to nearest fused blade center within 2.8% frame width
+                    best_d = 0.028 * out_w
+                    best_b = None
+                    for bcx, bcy in blade_centers:
+                        d_b = math.hypot(p_bot[0] - bcx, p_bot[1] - bcy)
+                        if d_b <= best_d:
+                            best_d = d_b
+                            best_b = (bcx, bcy)
+                    if best_b is not None:
+                        p_bot = np.array(best_b, dtype=np.float64)
+                    st_out.append({
+                        "kind": "shaft", "team": s["team"], "score": s["score"],
+                        "poly": poly_px.tolist(),
+                        "axis": [[float(p_top[0]), float(p_top[1])], [float(p_bot[0]), float(p_bot[1])]],
+                    })
+            out = RM.render_modern_frame(
+                fr_out, pf, st_out, pkf, H_p2i=H_p2i, residual_ft=res_map.get(fidx),
+                all_players_df=pl_4k, frame_idx=fidx,
+                team_logos=team_logos, team_names=team_names, state=state,
+                events_df=events_df, t_sec=fidx / fps_in, system_info=sys_by_frame.get(fidx),
+            )
+        else:
+            # Clean raw broadcast on uncalibrated crowd/bench/celebration cuts (zero random detections!)
+            out = fr_out
+        assert proc.stdin is not None
+        proc.stdin.write(out.tobytes())
+    assert proc.stdin is not None
+    proc.stdin.close()
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"ffmpeg exited with code {rc}")
+    Path(tmp_out).replace(args.out)
+    print(f"SAVED_OK ({out_w}x{out_h}): {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+nhl_weights_bundle/
+yolo_ultralytics/
+trained_kaggle/
+rfdetr/
+yolo11m.pt
+nhl_10k_qc/
+__pycache__/
+*.pt
+*.zip
+.DS_Store

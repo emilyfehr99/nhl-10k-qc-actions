@@ -1,0 +1,6 @@
+ultralytics
+opencv-python-headless
+pandas
+pillow
+numpy
+kaggle

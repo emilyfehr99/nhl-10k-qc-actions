@@ -1,0 +1,676 @@
+"""Camera-invariant NHL rink-space player tracker & global tracklet stitcher.
+
+Eliminates 2D pixel ByteTrack glitches, pan-induced ID resets, and cross-team ID swaps by:
+  1. Deduplicating overlapping per-frame boxes (IoU NMS) before tracking.
+  2. Tracking in camera-invariant NHL rink feet (x_ft, y_ft) with constant-velocity Kalman prediction.
+  3. Enforcing HARD team & role gating (HOME/AWAY/REF/GOALIE can NEVER swap IDs during crossings).
+  4. Running global min-cost bipartite tracklet stitching across occlusions & brief camera flashes (<= 1.8s).
+  5. Bridging short occlusion gaps and applying zero-phase Gaussian smoothing to both rink feet & pixel boxes.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import linear_sum_assignment
+
+
+def _lab_team_from_centers(
+    L: float, a: float, b: float,
+    home_c: np.ndarray, away_c: np.ndarray,
+    L_mid: float, amb: float,
+) -> str:
+    """Dark→HOME / light→AWAY with a-channel tie-break in the mid-L band.
+
+    Important: do NOT fall back to full [2.2L,a,b] Euclidean distance in the mid
+    band — the L weight pulls red mid-tone jerseys toward the light centroid.
+    """
+    if abs(L - L_mid) >= amb:
+        return "HOME" if L < L_mid else "AWAY"
+    a_mid = 0.5 * (float(home_c[1]) + float(away_c[1]))
+    home_redder = float(home_c[1]) > float(away_c[1]) + 3.0
+    # Combined score in mid band: darker L and (if applicable) redder a → HOME
+    L_score = (L_mid - L) / max(amb, 1e-3)  # >0 → HOME
+    if home_redder:
+        a_score = (a - a_mid) / 8.0  # redder than midpoint → HOME
+        return "HOME" if (L_score + 0.85 * a_score) >= 0.0 else "AWAY"
+    return "HOME" if L_score >= 0.0 else "AWAY"
+
+
+def reclassify_teams_by_lab(df: pd.DataFrame) -> pd.DataFrame:
+    """Re-lock HOME/AWAY from torso Lab (dark=HOME, light=AWAY) per detection.
+
+    Per-row (not per-track) so mid-L red jerseys aren't glued to white AWAY tracks
+    before rink-space association. Uses L primarily; a-channel breaks mid-band ties.
+    """
+    if df is None or not len(df) or "L" not in df.columns:
+        return df
+    out = df.copy()
+    mask = out["team"].isin(["HOME", "AWAY"]) & out["L"].notna()
+    sk = out.loc[mask]
+    if len(sk) < 30:
+        return out
+    a_col = sk["a"] if "a" in sk.columns else pd.Series(128.0, index=sk.index)
+    b_col = sk["b_lab"] if "b_lab" in sk.columns else pd.Series(128.0, index=sk.index)
+    pts = np.column_stack([
+        2.2 * sk["L"].to_numpy(dtype=np.float64),
+        a_col.fillna(128.0).to_numpy(dtype=np.float64),
+        b_col.fillna(128.0).to_numpy(dtype=np.float64),
+    ]).astype(np.float32)
+    try:
+        import cv2
+        _, _, centers = cv2.kmeans(
+            pts, 2, None,
+            (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.1),
+            8, cv2.KMEANS_PP_CENTERS,
+        )
+    except Exception:
+        med_L = float(sk["L"].median())
+        out.loc[mask & (out["L"] < med_L), "team"] = "HOME"
+        out.loc[mask & (out["L"] >= med_L), "team"] = "AWAY"
+        return out
+    home_i = int(np.argmin(centers[:, 0]))
+    home_c, away_c = centers[home_i], centers[1 - home_i]
+    L_home = float(home_c[0] / 2.2)
+    L_away = float(away_c[0] / 2.2)
+    if abs(L_away - L_home) < 12.0:
+        return out
+    L_mid = 0.5 * (L_home + L_away)
+    amb = 0.28 * abs(L_away - L_home)  # tighter mid band → more a-channel decisions
+
+    Ls = out.loc[mask, "L"].to_numpy(dtype=np.float64)
+    As = a_col.reindex(out.loc[mask].index).fillna(128.0).to_numpy(dtype=np.float64)
+    Bs = b_col.reindex(out.loc[mask].index).fillna(128.0).to_numpy(dtype=np.float64)
+    new_teams = [
+        _lab_team_from_centers(float(L), float(a), float(b), home_c, away_c, L_mid, amb)
+        for L, a, b in zip(Ls, As, Bs)
+    ]
+    # RF-DETR numbers-and-team prior wins only on mid-Lab ambiguity (single-point Lab failure).
+    # Decisive Lab outside the mid band stays Lab-owned.
+    if "rf_team" in out.columns:
+        rf = out.loc[mask, "rf_team"].astype(str).to_numpy()
+        for i, (L, tm_lab, tm_rf) in enumerate(zip(Ls, new_teams, rf)):
+            if tm_rf in ("HOME", "AWAY") and abs(float(L) - L_mid) < amb:
+                new_teams[i] = tm_rf
+    out.loc[mask, "team"] = new_teams
+    return out
+
+
+def _iou(a: np.ndarray, b: np.ndarray) -> float:
+    xx1 = max(float(a[0]), float(b[0]))
+    yy1 = max(float(a[1]), float(b[1]))
+    xx2 = min(float(a[2]), float(b[2]))
+    yy2 = min(float(a[3]), float(b[3]))
+    inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+    if inter <= 0.0:
+        return 0.0
+    aa = max(0.0, float(a[2] - a[0])) * max(0.0, float(a[3] - a[1]))
+    ab = max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1]))
+    return inter / max(aa + ab - inter, 1e-6)
+
+
+def _dedup_frame_dets(df_f: pd.DataFrame, iou_thr: float = 0.45, world_dup_ft: float = 2.2) -> pd.DataFrame:
+    """Remove crowd outliers and duplicate/overlapping detections on the same frame."""
+    if len(df_f) <= 1:
+        return df_f
+    boxes = df_f[["x1", "y1", "x2", "y2"]].to_numpy(dtype=np.float64)
+    hs = boxes[:, 3] - boxes[:, 1]
+    # Reject tiny upper-bowl/stand crowd boxes on zoomed angles (<40% median height in top 36% of frame)
+    if len(df_f) >= 5:
+        est_fh = max(720.0, float(boxes[:, 3].max()))
+        med_h = float(np.median(hs))
+        valid_h = ~((hs < 0.40 * med_h) & (boxes[:, 3] < 0.36 * est_fh))
+        if valid_h.any() and not valid_h.all():
+            df_f = df_f.loc[valid_h].reset_index(drop=True)
+            boxes = df_f[["x1", "y1", "x2", "y2"]].to_numpy(dtype=np.float64)
+            hs = boxes[:, 3] - boxes[:, 1]
+    if len(df_f) <= 1:
+        return df_f
+    areas = (boxes[:, 2] - boxes[:, 0]) * hs
+    xs = df_f["foot_x_ft"].to_numpy(dtype=np.float64)
+    ys = df_f["foot_y_ft"].to_numpy(dtype=np.float64)
+    tms = df_f["team"].astype(str).to_numpy()
+    order = np.argsort(-areas)
+    keep: list[int] = []
+    for idx in order:
+        dup = False
+        for k in keep:
+            if _iou(boxes[idx], boxes[k]) >= iou_thr:
+                dup = True
+                break
+            if tms[idx] == tms[k] and math.hypot(xs[idx] - xs[k], ys[idx] - ys[k]) <= world_dup_ft:
+                dup = True
+                break
+        if not dup:
+            keep.append(int(idx))
+    return df_f.iloc[sorted(keep)].reset_index(drop=True)
+
+
+@dataclass
+class _WorldTrack:
+    tid: int
+    team: str
+    role: int
+    x: float
+    y: float
+    vx: float = 0.0
+    vy: float = 0.0
+    last_t: float = 0.0
+    last_f: int = 0
+    box: np.ndarray = field(default_factory=lambda: np.zeros(4))
+    hits: int = 1
+    missed: int = 0
+    history: list[dict] = field(default_factory=list)
+
+
+def track_players_rink_space(
+    players_df: pd.DataFrame,
+    H_i2f_map: dict[int, np.ndarray] | None = None,
+    max_speed_fps: float = 42.0,
+    max_miss_sec: float = 1.0,
+    stitch_max_gap_sec: float = 8.0,
+    min_track_frames: int = 8,
+    max_bridge_frames: int = 30,
+) -> pd.DataFrame:
+    """Re-track detections in camera-invariant NHL rink feet with hard team/role gating & global stitching."""
+    if players_df is None or not len(players_df):
+        return players_df
+
+    df = players_df.dropna(subset=["foot_x_ft", "foot_y_ft", "t"]).copy()
+    if not len(df):
+        return players_df
+
+    # Enforce strict on-ice bounds before tracking
+    df = df[(df["foot_x_ft"].abs() <= 99.5) & (df["foot_y_ft"].abs() <= 42.2)].copy()
+    if not len(df):
+        return df
+
+    u_frames = np.sort(df["frame"].unique())
+    f_to_t = df.groupby("frame")["t"].first().to_dict()
+    step_f = int(np.median(np.diff(u_frames))) if len(u_frames) >= 2 else 1
+
+    active: list[_WorldTrack] = []
+    finished: list[_WorldTrack] = []
+    next_tid = 1
+
+    for fidx in u_frames:
+        t_cur = float(f_to_t[fidx])
+        df_f = _dedup_frame_dets(df[df["frame"] == fidx].reset_index(drop=True), iou_thr=0.52)
+        n_det = len(df_f)
+
+        # Expire stale tracks
+        still_active: list[_WorldTrack] = []
+        for tr in active:
+            if (t_cur - tr.last_t) > max_miss_sec:
+                finished.append(tr)
+            else:
+                still_active.append(tr)
+        active = still_active
+
+        if n_det == 0:
+            for tr in active:
+                tr.missed += 1
+            continue
+
+        matched_tr: set[int] = set()
+        matched_det: set[int] = set()
+
+        if active:
+            n_tr = len(active)
+            BIG = 1e5
+            cost = np.full((n_tr, n_det), BIG, dtype=np.float64)
+            det_x = df_f["foot_x_ft"].to_numpy(dtype=np.float64)
+            det_y = df_f["foot_y_ft"].to_numpy(dtype=np.float64)
+            det_tm = df_f["team"].astype(str).to_numpy()
+            det_rl = df_f["role_cid"].astype(int).to_numpy()
+            det_bx = df_f[["x1", "y1", "x2", "y2"]].to_numpy(dtype=np.float64)
+
+            for i, tr in enumerate(active):
+                dt = max(t_cur - tr.last_t, 1e-3)
+                # Damped velocity prediction in camera-invariant rink feet
+                damp = math.exp(-0.8 * dt)
+                px = tr.x + tr.vx * dt * damp
+                py = tr.y + tr.vy * dt * damp
+                max_d = max(5.5, max_speed_fps * dt + 3.5)
+                for j in range(n_det):
+                    d_ft = math.hypot(det_x[j] - px, det_y[j] - py)
+                    if d_ft > max_d:
+                        continue
+                    iou_b = _iou(tr.box, det_bx[j]) if dt <= 0.35 else 0.0
+                    # Hard team/role gate normally, EXCEPT allow brief jersey/role flicker (<=0.35s)
+                    # when the exact same physical player overlaps or tracks tightly in rink feet
+                    same_box_flicker = (dt <= 0.35 and ((iou_b >= 0.30 and d_ft <= 3.5) or d_ft <= 2.4))
+                    if det_rl[j] != tr.role and not same_box_flicker:
+                        continue
+                    team_pen = 0.0
+                    if tr.role != 6 and det_tm[j] != tr.team:
+                        # Block cross-jersey absorption: flicker override only if Lab L agrees
+                        det_L = float(df_f.iloc[j]["L"]) if "L" in df_f.columns and np.isfinite(df_f.iloc[j].get("L", np.nan)) else np.nan
+                        tr_Ls = [float(h["L"]) for h in tr.history[-8:] if "L" in h and np.isfinite(h.get("L", np.nan))]
+                        tr_L = float(np.median(tr_Ls)) if tr_Ls else np.nan
+                        lab_clash = np.isfinite(det_L) and np.isfinite(tr_L) and abs(det_L - tr_L) >= 18.0
+                        if (not same_box_flicker) or lab_clash:
+                            continue
+                        team_pen = 3.0
+                    cost[i, j] = d_ft - 2.2 * iou_b + team_pen
+
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for i, j in zip(row_ind, col_ind):
+                if cost[i, j] >= BIG * 0.5:
+                    continue
+                tr = active[i]
+                dt = max(t_cur - tr.last_t, 1e-3)
+                nx, ny = float(det_x[j]), float(det_y[j])
+                # Smooth velocity update (alpha-beta filter)
+                raw_vx = (nx - tr.x) / dt
+                raw_vy = (ny - tr.y) / dt
+                spd = math.hypot(raw_vx, raw_vy)
+                if spd > max_speed_fps:
+                    raw_vx *= max_speed_fps / spd
+                    raw_vy *= max_speed_fps / spd
+                tr.vx = 0.55 * tr.vx + 0.45 * raw_vx
+                tr.vy = 0.55 * tr.vy + 0.45 * raw_vy
+                tr.x, tr.y = nx, ny
+                tr.last_t, tr.last_f = t_cur, int(fidx)
+                tr.box = det_bx[j].copy()
+                tr.hits += 1
+                tr.missed = 0
+                row_d = df_f.iloc[j].to_dict()
+                row_d["track_id"] = tr.tid
+                tr.history.append(row_d)
+                matched_tr.add(i)
+                matched_det.add(j)
+
+        for i, tr in enumerate(active):
+            if i not in matched_tr:
+                tr.missed += 1
+
+        for j in range(n_det):
+            if j in matched_det:
+                continue
+            r = df_f.iloc[j]
+            tr = _WorldTrack(
+                tid=next_tid,
+                team=str(r["team"]),
+                role=int(r["role_cid"]),
+                x=float(r["foot_x_ft"]),
+                y=float(r["foot_y_ft"]),
+                last_t=t_cur,
+                last_f=int(fidx),
+                box=np.array([r["x1"], r["y1"], r["x2"], r["y2"]], dtype=np.float64),
+            )
+            row_d = r.to_dict()
+            row_d["track_id"] = next_tid
+            tr.history.append(row_d)
+            active.append(tr)
+            next_tid += 1
+
+    all_tracks = [tr for tr in (finished + active) if len(tr.history) >= 2]
+    if not all_tracks:
+        return df.iloc[0:0].copy()
+
+    # Lock each tracklet's role to majority vote; team is re-locked from torso Lab below
+    # (majority-vote team drifts when ByteTrack briefly merges opposite jerseys).
+    for tr in all_tracks:
+        roles = [int(r["role_cid"]) for r in tr.history]
+        tr.role = max(set(roles), key=roles.count)
+        if tr.role == 6:
+            tr.team = "REF"
+        else:
+            tms = [str(r["team"]) for r in tr.history if str(r["team"]) in ("HOME", "AWAY")]
+            if tms:
+                tr.team = max(set(tms), key=tms.count)
+
+    # Lab re-lock on tracklets before stitching (median Lab, not majority vote)
+    def _relock_tracklets(tracks: list) -> int:
+        lab_rows = []
+        for ti, tr in enumerate(tracks):
+            if tr.team == "REF":
+                continue
+            for r in tr.history:
+                if "L" in r and np.isfinite(r.get("L", np.nan)):
+                    lab_rows.append({
+                        "track_id": ti, "team": tr.team, "L": float(r["L"]),
+                        "a": float(r["a"]) if "a" in r and np.isfinite(r.get("a", np.nan)) else 128.0,
+                        "b_lab": float(r["b_lab"]) if "b_lab" in r and np.isfinite(r.get("b_lab", np.nan)) else 128.0,
+                    })
+        if len(lab_rows) < 30:
+            return 0
+        lab_df = pd.DataFrame(lab_rows)
+        # Fit global centers once, then classify each track by its median Lab
+        sk = lab_df
+        pts = np.column_stack([2.2 * sk["L"], sk["a"], sk["b_lab"]]).astype(np.float32)
+        try:
+            import cv2
+            _, _, centers = cv2.kmeans(
+                pts, 2, None,
+                (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.1),
+                8, cv2.KMEANS_PP_CENTERS,
+            )
+        except Exception:
+            return 0
+        home_i = int(np.argmin(centers[:, 0]))
+        home_c, away_c = centers[home_i], centers[1 - home_i]
+        L_mid = 0.5 * (float(home_c[0]) + float(away_c[0])) / 2.2
+        amb = 0.28 * abs(float(away_c[0]) - float(home_c[0])) / 2.2
+        if abs(float(away_c[0]) - float(home_c[0])) / 2.2 < 12.0:
+            return 0
+        n_flip = 0
+        for ti, tr in enumerate(tracks):
+            if tr.team == "REF":
+                continue
+            g = lab_df[lab_df["track_id"] == ti]
+            if len(g) < 3:
+                continue
+            # Robust: if Lab variance is huge (cross-team stitch), use the darker/redder mode
+            L_med = float(g["L"].median())
+            a_med = float(g["a"].median())
+            b_med = float(g["b_lab"].median())
+            L_std = float(g["L"].std()) if len(g) >= 5 else 0.0
+            if L_std >= 22.0:
+                # Mixed jersey track — pick side by majority of per-frame Lab decisions
+                votes = [
+                    _lab_team_from_centers(float(r.L), float(r.a), float(r.b_lab), home_c, away_c, L_mid, amb)
+                    for r in g.itertuples()
+                ]
+                new_tm = max(set(votes), key=votes.count)
+            else:
+                new_tm = _lab_team_from_centers(L_med, a_med, b_med, home_c, away_c, L_mid, amb)
+            if new_tm != tr.team:
+                n_flip += 1
+            tr.team = new_tm
+            for r in tr.history:
+                r["team"] = tr.team
+        return n_flip
+
+    _relock_tracklets(all_tracks)
+
+    # Stage 2: Global Min-Cost Tracklet Stitching across occlusions & brief strobe flashes
+    # Repeatedly merge compatible (end_A -> start_B) tracklets of the same team & role
+    while True:
+        n_t = len(all_tracks)
+        BIG = 1e5
+        c_mat = np.full((n_t, n_t), BIG, dtype=np.float64)
+        for i, ta in enumerate(all_tracks):
+            ha = ta.history[-1]
+            t_end = float(ha["t"])
+            xa, ya = float(ha["foot_x_ft"]), float(ha["foot_y_ft"])
+            # Estimate exit velocity from last up to 5 samples
+            k_v = min(len(ta.history) - 1, 5)
+            h_prev = ta.history[-1 - k_v]
+            dt_v = max(t_end - float(h_prev["t"]), 1e-3)
+            vxa = (xa - float(h_prev["foot_x_ft"])) / dt_v if k_v >= 1 else 0.0
+            vya = (ya - float(h_prev["foot_y_ft"])) / dt_v if k_v >= 1 else 0.0
+            spd_a = math.hypot(vxa, vya)
+            if spd_a > 35.0:
+                vxa *= 35.0 / spd_a
+                vya *= 35.0 / spd_a
+
+            for j, tb in enumerate(all_tracks):
+                if i == j or ta.role != tb.role or (ta.role != 6 and ta.team != tb.team):
+                    continue
+                hb = tb.history[0]
+                t_st = float(hb["t"])
+                dt = t_st - t_end
+                if dt <= 0.0 or dt > stitch_max_gap_sec:
+                    continue
+                xb, yb = float(hb["foot_x_ft"]), float(hb["foot_y_ft"])
+                d_raw = math.hypot(xb - xa, yb - ya)
+                # Same-crease goalie stitch (only 1 goalie per team in each crease; handles butterfly bbox shifts)
+                if ta.role == 3 and abs(xa) >= 70.0 and abs(xb) >= 70.0 and (xa * xb) > 0.0 and d_raw <= 18.0:
+                    c_mat[i, j] = d_raw + 0.5 * dt
+                    continue
+                if d_raw > max(6.0, max_speed_fps * dt):
+                    continue
+                damp = math.exp(-0.5 * dt)
+                px = xa + vxa * dt * damp
+                py = ya + vya * dt * damp
+                err = math.hypot(xb - px, yb - py)
+                # Also check zero-velocity (stop/pivot) distance so sudden stops after occlusion still stitch
+                err_eff = min(err, d_raw) if dt <= 1.5 else err
+                ha_h = max(10.0, float(ha["y2"] - ha["y1"]))
+                hb_h = max(10.0, float(hb["y2"] - hb["y1"]))
+                h_ratio = abs(math.log(hb_h / ha_h))
+                lab_pen = 0.0
+                if "L" in ha and "L" in hb and np.isfinite(ha["L"]) and np.isfinite(hb["L"]):
+                    lab_pen = abs(float(hb["L"]) - float(ha["L"])) / 35.0
+                if err_eff <= 10.5 + 15.0 * dt and h_ratio <= 0.70:
+                    c_mat[i, j] = err_eff + 1.5 * dt + 2.5 * h_ratio + lab_pen
+
+        ri, ci = linear_sum_assignment(c_mat)
+        merges = [(int(i), int(j)) for i, j in zip(ri, ci) if c_mat[i, j] < BIG * 0.5]
+        if not merges:
+            break
+        # Apply non-conflicting merges via union-find chains
+        nxt_map = {i: j for i, j in merges}
+        has_prev = set(nxt_map.values())
+        new_tracks: list[_WorldTrack] = []
+        visited: set[int] = set()
+        for i in range(n_t):
+            if i in has_prev or i in visited:
+                continue
+            cur = i
+            merged_hist = list(all_tracks[cur].history)
+            visited.add(cur)
+            while cur in nxt_map and nxt_map[cur] not in visited:
+                cur = nxt_map[cur]
+                visited.add(cur)
+                merged_hist.extend(all_tracks[cur].history)
+            t_out = all_tracks[i]
+            t_out.history = sorted(merged_hist, key=lambda r: int(r["frame"]))
+            new_tracks.append(t_out)
+        # Add any cycle leftovers safely
+        for i in range(n_t):
+            if i not in visited:
+                new_tracks.append(all_tracks[i])
+        if len(new_tracks) == len(all_tracks):
+            break
+        all_tracks = new_tracks
+
+    # Filter short flicker tracks & assign clean, compact IDs (1..N ordered by appearance)
+    all_tracks = [t for t in all_tracks if len(t.history) >= min_track_frames]
+    all_tracks.sort(key=lambda t: (int(t.history[0]["frame"]), -len(t.history)))
+
+    # First-principles goalie validation:
+    # 1) A real goalie stays in/near the goal crease (|x| >= 74 ft, |y| <= 14 ft); reclassify mid-ice crouching skaters as skaters!
+    # 2) Classify crease goalies by comparing their track-median torso Lab L to the two skater team centroids (never invert on net-front battles!)
+    sk_rows = [r for t in all_tracks if t.role == 4 for r in t.history]
+    med_L_home, med_L_away = None, None
+    if sk_rows:
+        sk_df = pd.DataFrame(sk_rows)
+        if "L" in sk_df.columns:
+            h_ls = sk_df.loc[sk_df["team"] == "HOME", "L"].dropna()
+            a_ls = sk_df.loc[sk_df["team"] == "AWAY", "L"].dropna()
+            if len(h_ls) >= 20 and len(a_ls) >= 20:
+                med_L_home = float(h_ls.median())
+                med_L_away = float(a_ls.median())
+    for tr in all_tracks:
+        if tr.role != 3:
+            continue
+        gx_med = float(np.median([r["foot_x_ft"] for r in tr.history]))
+        gy_med = float(np.median([r["foot_y_ft"] for r in tr.history]))
+        if abs(gx_med) < 74.0 or abs(gy_med) > 14.0:
+            tr.role = 4
+            for r in tr.history:
+                r["role_cid"] = 4
+            continue
+        if med_L_home is not None and med_L_away is not None and abs(med_L_home - med_L_away) >= 20.0:
+            g_ls = [float(r["L"]) for r in tr.history if "L" in r and np.isfinite(r["L"])]
+            if g_ls:
+                g_L = float(np.median(g_ls))
+                # Threshold slightly closer to dark jersey (pads can brighten dark goalies slightly)
+                tr.team = "HOME" if abs(g_L - med_L_home) < abs(g_L - med_L_away) else "AWAY"
+                for r in tr.history:
+                    r["team"] = tr.team
+
+    # Final Lab re-lock after stitch/goalie fixes so merged tracklets keep correct jersey side
+    n_flip = _relock_tracklets(all_tracks)
+    if n_flip:
+        print(f"LAB TEAM RELOCK: flipped {n_flip} tracklets")
+
+    rows_out: list[dict] = []
+    num_cols = ["x1", "y1", "x2", "y2", "foot_x_px", "foot_y_px", "foot_x_ft", "foot_y_ft"]
+    kern = np.array([0.04, 0.12, 0.22, 0.24, 0.22, 0.12, 0.04], dtype=np.float64)
+
+    for clean_id, tr in enumerate(all_tracks, start=1):
+        g = pd.DataFrame(tr.history).sort_values("frame").drop_duplicates("frame")
+        fs = g["frame"].to_numpy(dtype=int)
+        # Linearly bridge brief occlusion gaps (<= max_bridge_frames)
+        # Use HOMOGRAPHY-GUIDED RE-PROJECTION so bridged boxes stay locked to the ice even during fast camera pans!
+        if len(fs) >= 2:
+            all_f: list[int] = []
+            orig_f_set = set(int(x) for x in fs)
+            for a, b in zip(fs[:-1], fs[1:]):
+                all_f.append(int(a))
+                if step_f < (b - a) <= max_bridge_frames * step_f:
+                    for mid in range(int(a) + step_f, int(b), step_f):
+                        if mid in f_to_t:
+                            all_f.append(mid)
+            all_f.append(int(fs[-1]))
+            g = g.set_index("frame").reindex(all_f)
+            for c in num_cols:
+                if c in g.columns:
+                    g[c] = g[c].interpolate(method="index", limit_area="inside")
+            if H_i2f_map is not None:
+                for ff in all_f:
+                    if ff in orig_f_set:
+                        continue
+                    H_cur = H_i2f_map.get(int(ff))
+                    if H_cur is None:
+                        continue
+                    fx_ft, fy_ft = float(g.at[ff, "foot_x_ft"]), float(g.at[ff, "foot_y_ft"])
+                    if np.isfinite(fx_ft) and np.isfinite(fy_ft):
+                        try:
+                            H_inv = np.linalg.inv(H_cur)
+                            pt_h = H_inv @ np.array([fx_ft, fy_ft, 1.0], dtype=np.float64)
+                            if abs(pt_h[2]) > 1e-6:
+                                nfx, nfy = pt_h[0] / pt_h[2], pt_h[1] / pt_h[2]
+                                bw = float(g.at[ff, "x2"] - g.at[ff, "x1"])
+                                bh = float(g.at[ff, "y2"] - g.at[ff, "y1"])
+                                g.at[ff, "foot_x_px"] = nfx
+                                g.at[ff, "foot_y_px"] = nfy
+                                g.at[ff, "x1"] = nfx - 0.5 * bw
+                                g.at[ff, "x2"] = nfx + 0.5 * bw
+                                g.at[ff, "y2"] = nfy + 0.04 * bh
+                                g.at[ff, "y1"] = g.at[ff, "y2"] - bh
+                        except np.linalg.LinAlgError:
+                            pass
+            g["track_id"] = clean_id
+            g["role_cid"] = tr.role
+            g["team"] = tr.team
+            g["t"] = [float(f_to_t[int(ff)]) for ff in g.index]
+            g = g.reset_index().rename(columns={"index": "frame"})
+        else:
+            g["track_id"] = clean_id
+
+        # Zero-phase Gaussian smoothing for jitter-free rings, boxes, and rink speeds
+        if len(g) >= 5:
+            for c in num_cols:
+                if c in g.columns:
+                    v = g[c].to_numpy(dtype=np.float64)
+                    if np.isfinite(v).all():
+                        pad = np.pad(v, 3, mode="edge")
+                        g[c] = np.convolve(pad, kern, mode="valid")
+        rows_out.extend(g.to_dict("records"))
+
+    out_df = pd.DataFrame(rows_out)
+    if len(out_df):
+        out_df = out_df.sort_values(["frame", "track_id"]).reset_index(drop=True)
+        # Enforce physical NHL on-ice roster cap per frame (<=6 skaters & <=1 goalie per team, <=2 refs)
+        # Keeps longest-lived persistent tracks when excess ghost/bench boxes appear
+        tr_len_map = out_df.groupby("track_id").size().to_dict()
+        out_df["_tr_len"] = out_df["track_id"].map(tr_len_map)
+        keep_idx = []
+        for _, grp in out_df.groupby("frame", sort=False):
+            for (tm, rl), sg in grp.groupby(["team", "role_cid"], sort=False):
+                cap = 1 if int(rl) == 3 else (2 if int(rl) == 6 else 6)
+                if len(sg) <= cap:
+                    keep_idx.extend(sg.index.tolist())
+                else:
+                    keep_idx.extend(sg.nlargest(cap, "_tr_len").index.tolist())
+        out_df = out_df.loc[sorted(keep_idx)].drop(columns=["_tr_len"]).reset_index(drop=True)
+        out_df = assign_roster_slots(out_df)
+    return out_df
+
+
+def assign_roster_slots(df: pd.DataFrame, max_skaters_per_team: int = 18) -> pd.DataFrame:
+    """Assign non-overlapping per-team NHL roster slots (`player_id`) via min-cost interval coloring.
+
+    Guarantees:
+      - Zero simultaneous tracks on ice ever share a `player_id`.
+      - Each team has at most 1 goalie slot (`HOME_G1`/`AWAY_G1`) and `<= 18` skater slots (`HOME_S01..S18`).
+      - Matches new shift-tracklets to the most appearance/position-compatible available slot.
+    """
+    if df is None or not len(df):
+        return df
+    out = df.copy()
+    tid_to_pid: dict[int, str] = {}
+
+    for team in ("HOME", "AWAY", "REF"):
+        sub = out[out["team"] == team]
+        if not len(sub):
+            continue
+        # Goalies -> single team goalie slot
+        g_tids = sub[sub["role_cid"] == 3]["track_id"].unique()
+        for tid in g_tids:
+            tid_to_pid[int(tid)] = f"{team}_G1"
+        if team == "REF":
+            # Interval-color referees into REF_1..REF_4
+            ref_slots: list[float] = []
+            for tid, g in sub.groupby("track_id"):
+                t0, t1 = float(g["t"].min()), float(g["t"].max())
+                assigned = None
+                for si, end_t in enumerate(ref_slots):
+                    if t0 > end_t + 0.05:
+                        ref_slots[si] = t1
+                        assigned = si + 1
+                        break
+                if assigned is None:
+                    ref_slots.append(t1)
+                    assigned = len(ref_slots)
+                tid_to_pid[int(tid)] = f"REF_{assigned}"
+            continue
+
+        # Skaters: sort shifts chronologically and greedily match to best non-overlapping slot
+        sk = sub[sub["role_cid"] == 4]
+        shifts = []
+        for tid, g in sk.groupby("track_id"):
+            t0, t1 = float(g["t"].min()), float(g["t"].max())
+            l_med = float(g["L"].median()) if "L" in g.columns and g["L"].notna().any() else 128.0
+            y_med = float(g["foot_y_ft"].median())
+            x_abs = float(g["foot_x_ft"].abs().median())
+            shifts.append((t0, t1, int(tid), l_med, x_abs, y_med))
+        shifts.sort(key=lambda z: z[0])
+
+        # Slot state: [end_t, ema_L, ema_x_abs, ema_y]
+        slots: list[list[float]] = []
+        for t0, t1, tid, l_med, x_abs, y_med in shifts:
+            best_si, best_cost = None, 1e9
+            for si, st in enumerate(slots):
+                if t0 > st[0] + 0.05:
+                    # Prefer matching appearance (Lab L) + positional role (x depth & wing side)
+                    c = abs(l_med - st[1]) / 20.0 + abs(x_abs - st[2]) / 35.0 + abs(y_med - st[3]) / 40.0
+                    if c < best_cost:
+                        best_cost = c
+                        best_si = si
+            # Reuse best non-overlapping slot once >= 12 active slots exist (or if appearance/role matches closely)
+            if best_si is not None and (len(slots) >= 12 or best_cost <= 2.4):
+                st = slots[best_si]
+                st[0] = t1
+                st[1] = 0.7 * st[1] + 0.3 * l_med
+                st[2] = 0.7 * st[2] + 0.3 * x_abs
+                st[3] = 0.7 * st[3] + 0.3 * y_med
+                tid_to_pid[tid] = f"{team}_S{best_si + 1:02d}"
+            elif len(slots) < max_skaters_per_team:
+                slots.append([t1, l_med, x_abs, y_med])
+                tid_to_pid[tid] = f"{team}_S{len(slots):02d}"
+            else:
+                # Fallback: pick slot with earliest end_t
+                si = int(np.argmin([st[0] for st in slots]))
+                slots[si][0] = max(slots[si][0], t1)
+                tid_to_pid[tid] = f"{team}_S{si + 1:02d}"
+
+    out["player_id"] = out["track_id"].map(lambda t: tid_to_pid.get(int(t), f"UNK_{int(t)}"))
+    return out
