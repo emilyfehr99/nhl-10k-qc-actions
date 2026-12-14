@@ -4,7 +4,7 @@ Runs **3 highlight clips** with play-log overlays on **GitHub-hosted CPU runners
 
 Public repo → unlimited Actions minutes. Not Colab / Kaggle / Paperspace.
 
-Weights come from GitHub Release `weights-v1` (no Kaggle secret needed).
+Weights come from GitHub Release `weights-v2` (no Kaggle secret needed).
 
 ## Trigger
 Actions → **NHL 3-clip play-log QC** → Run workflow
