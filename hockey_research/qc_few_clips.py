@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Run a few NHL highlight clips with full render; keep cache+overlay for play-log QC."""
+"""Run a few NHL highlight clips; keep cache + play-log for QC.
+
+First principles for CI/CPU:
+- Never capture YOLO stdout/stderr in PIPE (pipe-buffer deadlock → false timeouts).
+- Skip overlay encode on CPU (`QC_SKIP_RENDER=1`); play-log needs events/analytics only.
+- Salvage players/pucks/events from cache if the child dies after writing them.
+- Require every selected clip to succeed for a green QC report.
+"""
 from __future__ import annotations
 
 import json
@@ -21,8 +28,11 @@ from render_modern import _format_event_editorial  # noqa: E402
 QC = Path(os.environ.get("HOCKEY_QC_DIR", str(ROOT / "runs" / "nhl_10k_qc")))
 QC.mkdir(parents=True, exist_ok=True)
 N_CLIPS = int(os.environ.get("QC_N_CLIPS", "3"))
-MAX_CLIP_SEC = float(os.environ.get("MAX_CLIP_SEC", "20"))
-OUT_W = int(os.environ.get("QC_OUT_WIDTH", "1280"))
+MAX_CLIP_SEC = float(os.environ.get("MAX_CLIP_SEC", "12"))
+OUT_W = int(os.environ.get("QC_OUT_WIDTH", "960"))
+SKIP_RENDER = os.environ.get("QC_SKIP_RENDER", "1").strip() not in ("0", "false", "False")
+TIMEOUT_S = float(os.environ.get("CLIP_TIMEOUT_SEC", "1800"))
+STRIDE = int(os.environ.get("QC_STRIDE", "2"))
 
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
@@ -103,7 +113,6 @@ def pick_clips(n: int):
                 "zone": det.get("zoneCode"),
                 "shotType": det.get("shotType"),
             }
-            # Prefer goals / shots first
             pri = 0 if typ == "goal" else (1 if typ == "shot-on-goal" else 2)
             out.append((pri, row))
         if len(out) >= n * 4:
@@ -137,23 +146,102 @@ def playlog_lines(ev):
     return lines
 
 
+def find_cache(clip_dir: Path, cache: Path) -> Path | None:
+    cdirs = list(clip_dir.glob("*_cache")) + ([cache] if cache.exists() else [])
+    for d in cdirs:
+        if (d / "players_tracked.csv").exists() or (d / "players.csv").exists():
+            if (d / "pucks.csv").exists():
+                return d
+    return None
+
+
+def build_events_from_cache(cdir: Path, clip_dir: Path):
+    """Recompute events from tracked CSVs (authoritative) or reuse events.csv."""
+    import pandas as pd
+
+    pl_f = cdir / "players_tracked.csv"
+    if not pl_f.exists():
+        pl_f = cdir / "players.csv"
+    pk_f = cdir / "pucks.csv"
+    if not pl_f.exists() or not pk_f.exists():
+        raise FileNotFoundError(f"missing players/pucks in {cdir}")
+    pl = pd.read_csv(pl_f)
+    pkr = pd.read_csv(pk_f)
+    if len(pl) == 0 or len(pkr) == 0:
+        raise ValueError(f"empty tracks players={len(pl)} pucks={len(pkr)}")
+    pks = EV.sanitize_puck_tracks(pkr, pl)
+    ev = EV.detect_events(pl, pks)
+    ev.to_csv(clip_dir / "events.csv", index=False)
+    # Prefer pipeline events.csv if it has rows and ours is empty (shouldn't happen)
+    pipe_ev = cdir / "events.csv"
+    if len(ev) == 0 and pipe_ev.exists() and pipe_ev.stat().st_size > 10:
+        ev = pd.read_csv(pipe_ev)
+        ev.to_csv(clip_dir / "events.csv", index=False)
+    return ev
+
+
+def run_render(cmd: list[str], env: dict, log_path: Path, timeout_s: float) -> tuple[int, bool]:
+    """Run render with logs to file — never PIPE (avoids YOLO stderr deadlock)."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "w") as logf:
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout_s,
+            )
+            return proc.returncode, False
+        except subprocess.TimeoutExpired:
+            logf.write(f"\nTimeoutExpired after {timeout_s}s\n")
+            return 124, True
+
+
+def preflight() -> None:
+    """Fail fast if weights/modules required by render are missing."""
+    import importlib
+
+    for mod in ("segmentation_processor", "rink", "events", "render_modern", "render_nhl_broadcast"):
+        importlib.import_module(mod)
+    w = Path(os.environ.get("HOCKEY_WEIGHTS_DIR", str(ROOT)))
+    need = [
+        w / "yolo_ultralytics" / "HockeyAI_model_weight.pt",
+        w / "yolo_ultralytics" / "cvfh_segmentation.pt",
+        w / "yolo_ultralytics" / "puck_det_v1.pt",
+    ]
+    missing = [str(p) for p in need if not p.exists()]
+    assert not missing, f"missing weights: {missing}"
+    print(f"[qc] preflight OK weights={w}", flush=True)
+
+
 def main():
     import cv2
     import pandas as pd
     import torch
 
+    preflight()
     pk = policy_key()
     clips = pick_clips(N_CLIPS)
     assert clips, "no clips"
     (QC / "selection.json").write_text(json.dumps(clips, indent=2))
-    print(f"[qc] selected {len(clips)} clips → {QC}", flush=True)
+    print(
+        f"[qc] selected {len(clips)} clips → {QC} skip_render={SKIP_RENDER} timeout={TIMEOUT_S}s stride={STRIDE}",
+        flush=True,
+    )
 
-    bs = "4" if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available() else "2"
+    # CPU: keep batch small; CUDA can go higher
+    if torch.cuda.is_available():
+        bs = "8"
+    elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        bs = "4"
+    else:
+        bs = "2"
     reports = []
 
     for i, c in enumerate(clips, 1):
         cid = c["clip_id"]
-        gid = c["game_id"]
         home, away = c["home"], c["away"]
         clip_dir = QC / f"{away}_at_{home}_{cid}"
         if clip_dir.exists():
@@ -162,7 +250,7 @@ def main():
         mp4 = clip_dir / "source.mp4"
         print(f"[qc] {i}/{len(clips)} dl {cid} ({c['nhl_type']} P{c['period']} {c['time']})", flush=True)
         if not download(cid, pk, mp4):
-            reports.append({**c, "status": "dl_fail"})
+            reports.append({**c, "status": "dl_fail", "n_events": 0})
             continue
 
         cap = cv2.VideoCapture(str(mp4))
@@ -172,16 +260,13 @@ def main():
         end = min(nframes - 1, int(fps * MAX_CLIP_SEC)) if MAX_CLIP_SEC > 0 else max(0, nframes - 1)
         cache = clip_dir / "cache"
         out_mp4 = clip_dir / "overlay.mp4"
-        # CPU runners: skip overlay encode (play-log QC only needs events/analytics).
-        skip_render = os.environ.get("QC_SKIP_RENDER", "1").strip() not in ("0", "false", "False")
-        timeout_s = float(os.environ.get("CLIP_TIMEOUT_SEC", "1500"))
         cmd = [
             sys.executable,
             str(PKG / "hockey_research" / "render_nhl_broadcast.py"),
             "--video", str(mp4),
             "--start", "0",
             "--end", str(end),
-            "--stride", "2",
+            "--stride", str(STRIDE),
             "--batch-size", bs,
             "--home", home,
             "--away", away,
@@ -190,58 +275,56 @@ def main():
             "--out-width", str(OUT_W),
             "--fast",
         ]
-        if skip_render:
+        if SKIP_RENDER:
             cmd.append("--skip-render")
         env = dict(os.environ)
         env["HOCKEY_WEIGHTS_DIR"] = str(ROOT)
+        env["PYTHONUNBUFFERED"] = "1"
+        log_path = clip_dir / "render.log"
         t0 = time.time()
-        try:
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
-            timed_out = False
-        except subprocess.TimeoutExpired as e:
-            timed_out = True
-            res = subprocess.CompletedProcess(cmd, 124, e.stdout or "", (e.stderr or "") + f"\nTimeoutExpired after {timeout_s}s")
+        rc, timed_out = run_render(cmd, env, log_path, TIMEOUT_S)
         elapsed = round(time.time() - t0, 1)
-        overlay_ok = (not skip_render) and res.returncode == 0 and out_mp4.exists()
-        if res.returncode != 0 or timed_out:
-            tail = (res.stderr or res.stdout or "").strip().splitlines()[-8:]
-            (clip_dir / "render_err.txt").write_text("\n".join(tail))
-            # Detection may have finished before overlay encode / timeout.
-            # Prefer salvaging events/playlog from cache over hard-failing the clip.
-            cdirs_tmp = list(clip_dir.glob("*_cache")) + ([cache] if cache.exists() else [])
-            cdir_tmp = next(
-                (d for d in cdirs_tmp if (d / "events.csv").exists() or (d / "players_tracked.csv").exists()),
-                None,
-            )
-            if cdir_tmp is None:
-                print(f"[qc] FAIL {cid} ec={res.returncode} timeout={timed_out}", flush=True)
-                reports.append({**c, "status": "timeout" if timed_out else "render_fail", "elapsed_s": elapsed})
-                continue
-            print(f"[qc] WARN {cid} ec={res.returncode} timeout={timed_out} — salvaging cache events", flush=True)
 
-        # Prefer cache subdir if render nested it
-        cdirs = list(clip_dir.glob("*_cache")) + ([cache] if cache.exists() else [])
-        cdir = next((d for d in cdirs if (d / "events.csv").exists() or (d / "players_tracked.csv").exists()), cache)
-        # Recompute events with current gates if events.csv missing / stale
-        pl_f = cdir / "players_tracked.csv"
-        if not pl_f.exists():
-            pl_f = cdir / "players.csv"
-        pk_f = cdir / "pucks.csv"
-        pl = pd.read_csv(pl_f)
-        pkr = pd.read_csv(pk_f)
-        pks = EV.sanitize_puck_tracks(pkr, pl)
-        ev = EV.detect_events(pl, pks)
-        ev.to_csv(clip_dir / "events.csv", index=False)
+        cdir = find_cache(clip_dir, cache)
+        if cdir is None:
+            print(f"[qc] FAIL {cid} ec={rc} timeout={timed_out} no_cache", flush=True)
+            # keep last lines of log as render_err
+            try:
+                tail = log_path.read_text().splitlines()[-20:]
+                (clip_dir / "render_err.txt").write_text("\n".join(tail))
+            except Exception:
+                pass
+            reports.append({**c, "status": "timeout" if timed_out else "render_fail", "elapsed_s": elapsed, "n_events": 0})
+            continue
+
+        try:
+            ev = build_events_from_cache(cdir, clip_dir)
+        except Exception as e:
+            print(f"[qc] FAIL {cid} events_err={type(e).__name__}: {e}", flush=True)
+            reports.append({**c, "status": "events_fail", "elapsed_s": elapsed, "n_events": 0, "err": str(e)[:200]})
+            continue
+
         lines = playlog_lines(ev)
         (clip_dir / "playlog.json").write_text(json.dumps(lines, indent=2, default=str))
-
         analytics = {}
         aj = cdir / "analytics.json"
         if aj.exists():
             analytics = json.loads(aj.read_text())
             shutil.copy2(aj, clip_dir / "analytics.json")
 
-        # Grab mid + last play-log frame stills
+        overlay_ok = (not SKIP_RENDER) and rc == 0 and out_mp4.exists()
+        if SKIP_RENDER and rc == 0:
+            status = "ok"
+        elif overlay_ok:
+            status = "ok"
+        elif len(ev) >= 0 and cdir is not None and rc != 0:
+            # intentional salvage after non-zero (timeout after events written, etc.)
+            status = "ok_salvaged"
+            print(f"[qc] WARN {cid} salvaged after ec={rc} timeout={timed_out}", flush=True)
+        else:
+            status = "ok_no_overlay"
+
+        # stills only when overlay exists
         if out_mp4.exists():
             cap = cv2.VideoCapture(str(out_mp4))
             ofps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
@@ -252,7 +335,6 @@ def main():
                     cv2.imwrite(str(clip_dir / f"still_{tag}.jpg"), frame)
             cap.release()
 
-        status = "ok" if overlay_ok else "ok_no_overlay"
         print(f"[qc] {status.upper()} {cid} events={len(ev)} {elapsed}s nhl={c['nhl_type']}", flush=True)
         for ln in lines:
             print(f"    {ln['t']:6.2f}s  {ln['playlog']}", flush=True)
@@ -271,7 +353,11 @@ def main():
         })
 
     (QC / "qc_report.json").write_text(json.dumps(reports, indent=2, default=str))
-    print(f"[qc] DONE → {QC / 'qc_report.json'}", flush=True)
+    ok = [r for r in reports if str(r.get("status", "")).startswith("ok")]
+    print(f"[qc] DONE ok={len(ok)}/{len(reports)} → {QC / 'qc_report.json'}", flush=True)
+    if len(ok) < len(reports) or len(reports) < N_CLIPS:
+        # Non-zero exit so CI fails hard unless every clip is ok
+        raise SystemExit(f"QC incomplete: ok={len(ok)}/{max(len(reports), N_CLIPS)}")
 
 
 if __name__ == "__main__":

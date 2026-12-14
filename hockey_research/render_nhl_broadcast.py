@@ -1047,11 +1047,14 @@ def main() -> None:
             f"Exits={a['zone_exits_carry']}C/{a['zone_exits_clear']}Clr | Poss={a['possession_s']:.1f}s (OZ={a['oz_time_s']:.1f}s) | Gap={a['avg_entry_gap_ft']}ft"
         )
 
+    # Play-log / CI path: events + analytics are enough — skip sticks, systems, overlay encode.
+    if args.skip_render:
+        print(f"SKIP_RENDER_DONE: events={len(events_df)} → {cache}", flush=True)
+        return
+
     # Run or load stick shaft segmentation + stick blade detection on calibrated frames
     sticks_cache = cache / "sticks.json"
-    if args.skip_render:
-        sticks_by_frame = {}
-    elif args.reuse_cache and sticks_cache.exists():
+    if args.reuse_cache and sticks_cache.exists():
         sticks_by_frame = {int(k): v for k, v in json.loads(sticks_cache.read_text()).items()}
         print(f"LOADED STICKS CACHE: {sum(len(v) for v in sticks_by_frame.values())} detections across {len(sticks_by_frame)} frames")
     else:
@@ -1192,8 +1195,6 @@ def main() -> None:
 
     n_cal = sum(1 for f in f_indices if H_i2f_map.get(f) is not None)
     print(f"CALIBRATED: {n_cal}/{N} ({100 * n_cal / N:.1f}%) | VITERBI PUCK: {pk_df['frame'].nunique()}/{N} ({100 * pk_df['frame'].nunique() / N:.1f}%)")
-    if args.skip_render:
-        return
 
     # Output resolution (default 4K 3840x2160): upscale source via Lanczos + render ALL vector overlays natively at 4K!
     out_w = int(args.out_width) if args.out_width > 0 else fw

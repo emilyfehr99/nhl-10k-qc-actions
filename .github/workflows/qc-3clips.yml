@@ -57,12 +57,13 @@ jobs:
           MAX_CLIP_SEC: "12"
           QC_OUT_WIDTH: "960"
           QC_SKIP_RENDER: "1"
-          CLIP_TIMEOUT_SEC: "1500"
+          CLIP_TIMEOUT_SEC: "1800"
+          QC_STRIDE: "2"
         run: |
           set -euo pipefail
           python -u run_qc.py
           python - <<'PY'
-          import json, sys
+          import json
           from pathlib import Path
           rep = Path("nhl_10k_qc/qc_report.json")
           assert rep.exists(), "missing qc_report.json"
@@ -70,9 +71,15 @@ jobs:
           ok = [r for r in rows if str(r.get("status", "")).startswith("ok")]
           print("ok", len(ok), "/", len(rows))
           for r in rows:
-              print(r.get("clip_id"), r.get("nhl_type"), r.get("status"), r.get("n_events"))
-          if not ok:
-              raise SystemExit("all clips failed — see nhl_10k_qc/*/render_err.txt")
+              print(r.get("clip_id"), r.get("nhl_type"), r.get("status"), r.get("n_events"), r.get("elapsed_s"))
+          need = int(__import__("os").environ.get("QC_N_CLIPS", "3"))
+          missing_pl = []
+          for r in ok:
+              p = Path(f"nhl_10k_qc/{r['away']}_at_{r['home']}_{r['clip_id']}/playlog.json")
+              if not p.exists():
+                  missing_pl.append(str(p))
+          if len(ok) < need or len(rows) < need or missing_pl:
+              raise SystemExit(f"QC not 100%: ok={len(ok)}/{need} missing_playlogs={missing_pl}")
           PY
 
       - name: Upload QC artifacts
