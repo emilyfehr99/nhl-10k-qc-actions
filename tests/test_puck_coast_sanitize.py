@@ -57,7 +57,26 @@ def test_real_motion_kept():
     assert float(out["x_ft"].iloc[-1]) < float(out["x_ft"].iloc[0])
 
 
+def test_diagonal_rigid_coast_dropped():
+    """Clip2 failure: constant dx,dy @ score=0.50 crossing blue (both axes move)."""
+    rows = []
+    x, y = 43.5, 14.5
+    t0 = 0.4
+    for i in range(14):
+        rows.append({
+            "frame": 24 + 2 * i,
+            "t": t0 + i / 30.0,
+            "x_ft": x - i * 1.695,
+            "y_ft": y + i * 0.655,
+            "score": 0.50,
+        })
+    out = EV.sanitize_puck_tracks(pd.DataFrame(rows), players=None)
+    assert len(out) < 8, f"diagonal coast survived: {len(out)}"
+
+
 if __name__ == "__main__":
     test_linear_synthetic_coast_dropped()
     test_real_motion_kept()
+    test_diagonal_rigid_coast_dropped()
     print("ok")
+

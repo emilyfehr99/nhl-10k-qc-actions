@@ -385,13 +385,16 @@ def sanitize_puck_tracks(
             if len(dxs) < 7:
                 i += 1
                 continue
-            # Near-constant step vector + low lateral jitter ⇒ synthetic bridge, not puck
+            # Near-constant step vector ⇒ synthetic Viterbi bridge (not a real puck).
+            # GT CHI@FLA clip2: dx≈-1.70 every frame @ score=0.50 across the blue line —
+            # both axes move, so axis-lock alone missed it (std≈0).
             step_std = float(np.hypot(np.std(dxs), np.std(dys)))
             step_mean = float(np.hypot(np.mean(dxs), np.mean(dys)))
             x_span = float(abs(xs2[j - 1] - xs2[i]))
             y_span = float(abs(ys2[j - 1] - ys2[i]))
             locked_axis = x_span <= 1.5 or y_span <= 1.5
-            if step_mean >= 0.35 and step_std <= 0.12 and locked_axis:
+            rigid = step_std <= 0.08  # machine-straight coast
+            if step_mean >= 0.35 and step_std <= 0.12 and (locked_axis or rigid):
                 drop[i:j] = True
                 i = j
                 continue
@@ -723,11 +726,19 @@ def detect_events(
                                 is_carry = (d_att <= 8.0 and v_mph <= 32.0)
                                 subtype = "CARRY" if is_carry else "DUMP_IN"
                                 e_tid = att_tid if is_carry else -1
-                                emit(f1, t1, "ZONE_ENTRY", subtype, att_tm, e_tid, x_bl, y_bl, f"v={v_mph:.0f}mph,gap={d_def:.1f}ft", x_start=x0, y_start=y0, x_end=x1, y_end=y1)
+                                e_team = att_tm
+                                # DUMP_IN team = who released (possession at pre-cross), not only OZ attack map
+                                # (GT CHI@FLA clip2: AWAY rimmed into HOME OZ but log said HOME DUMP_IN)
+                                if subtype == "DUMP_IN":
+                                    tid_r, tm_r, d_r = _nearest_skater(pl_f, x0, y0)
+                                    if tm_r and d_r <= 14.0:
+                                        e_team = tm_r
+                                        e_tid = -1
+                                emit(f1, t1, "ZONE_ENTRY", subtype, e_team, e_tid, x_bl, y_bl, f"v={v_mph:.0f}mph,gap={d_def:.1f}ft", x_start=x0, y_start=y0, x_end=x1, y_end=y1)
                                 last_entry_t = t1
                                 pending_entry = {"t": t1, "team": att_tm, "zone": z1, "gap_ft": d_def, "denied": False}
                                 if subtype == "DUMP_IN":
-                                    pending_dump = {"t": t1, "team": att_tm, "zone": z1, "recovered": False}
+                                    pending_dump = {"t": t1, "team": e_team, "zone": z1, "recovered": False}
                         else:
                             e_team = confirmed_owner["team"] if (confirmed_owner and (t1 - confirmed_owner["t"]) <= 2.5) else (team if dist <= 7.5 else "")
                             if e_team:
@@ -746,13 +757,22 @@ def detect_events(
                     x_bl = 25.0 if z0 == "R" else -25.0
                     alpha_bl = float(np.clip((x_bl - x0) / (x1 - x0), 0.0, 1.0)) if abs(x1 - x0) > 1e-4 else 1.0
                     y_bl = float(y0 + alpha_bl * (y1 - y0))
-                    # Zone exit belongs to the team DEFENDING zone z0 (their DZ) when attack_gx is known
+                    # Defending team of z0 (DZ clear) vs attacking team (OZ reverse exit)
                     def_tm = next((tm for tm, agx in attack_gx.items() if (agx > 0 and z0 == "L") or (agx < 0 and z0 == "R")), "")
-                    e_team = def_tm or (confirmed_owner["team"] if (confirmed_owner and (t1 - confirmed_owner["t"]) <= 0.8) else team)
+                    att_tm_z = next((tm for tm, agx in attack_gx.items() if (agx > 0 and z0 == "R") or (agx < 0 and z0 == "L")), "")
+                    _, _, d_def_z = _nearest_skater(pl_f, x1, y1, team_filter=def_tm) if def_tm else (-1, "", 1e9)
+                    _, _, d_att_z = _nearest_skater(pl_f, x1, y1, team_filter=att_tm_z) if att_tm_z else (-1, "", 1e9)
+                    tid_pos, tm_pos, d_pos = _nearest_skater(pl_f, x1, y1)
+                    # Possession first (GT CHI@FLA clip2: white AWAY had puck; def_tm-only → false HOME CLEAR)
+                    if tm_pos and d_pos <= 10.0:
+                        e_team = tm_pos
+                    elif att_tm_z and d_att_z <= d_def_z + 1.5 and d_att_z <= 12.0:
+                        e_team = att_tm_z
+                    else:
+                        e_team = def_tm or (confirmed_owner["team"] if (confirmed_owner and (t1 - confirmed_owner["t"]) <= 0.8) else team)
                     v_mph = min(95.0, v_disp_fps * 0.6818)
                     _, _, d_ex = _nearest_skater(pl_f, x1, y1, team_filter=e_team) if e_team else (tid, team, dist)
                     subtype = "CARRY" if (d_ex <= 7.0 and v_mph <= 32.0) else "CLEAR"
-                    # CLEAR requires board-path or nearby defending skater (avoid attributing SJS rims to PIT)
                     board_clear = abs(y_bl) >= 18.0 or abs(y1) >= 18.0
                     if subtype == "CLEAR" and d_ex > 12.0 and not board_clear:
                         e_team = confirmed_owner["team"] if (confirmed_owner and (t1 - confirmed_owner["t"]) <= 0.8) else e_team
@@ -762,7 +782,6 @@ def detect_events(
                         emit(f1, t1, "ZONE_EXIT", subtype, e_team, tid if subtype == "CARRY" else -1, x_bl, y_bl, f"v={v_mph:.0f}mph", x_start=x0, y_start=y0, x_end=x1, y_end=y1)
                         last_entry_t = t1
                         pending_dump = None
-                        # Exit clears live OZ possession so the other team can re-enter
                         if pending_entry is not None and pending_entry.get("zone") == z0:
                             pending_entry = None
 
@@ -897,6 +916,17 @@ def detect_events(
                     s_tid = s_tid0 if s_d0 <= 18.0 else (last_pass["to_tid"] if (last_pass and last_pass["team"] == s_team) else -1)
                     # Reject clearing passes by the DEFENDING team if no attacking shooter is within 25 ft and puck didn't enter net
                     if s_d0 > 25.0 and not (abs(x1) >= 88.2 and abs(y1) <= 4.2):
+                        continue
+                    # GT CHI@FLA clip3: puck coasted toward HOME net while only HOME (defenders)
+                    # were nearby — attack_gx forced AWAY crease-wide. Require attacker closer
+                    # than the nearest defender (or at least competitive).
+                    def_tm_gx = "AWAY" if att_team_for_gx == "HOME" else "HOME"
+                    _, _, d_def_gx = _nearest_skater(pl_f0, x0, y0, team_filter=def_tm_gx)
+                    if (
+                        d_def_gx <= 12.0
+                        and (s_d0 > 16.0 or s_d0 > d_def_gx + 4.0)
+                        and not (abs(x1) >= 88.2 and abs(y1) <= 4.2)
+                    ):
                         continue
                 else:
                     s_tid, s_team = (s_tid0, s_team0) if s_d0 <= 7.5 else ((confirmed_owner["tid"], confirmed_owner["team"]) if confirmed_owner else (s_tid0, s_team0))
