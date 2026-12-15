@@ -75,16 +75,22 @@ jobs:
                     r.get("has_goal"), r.get("elapsed_s"))
           need = int(__import__("os").environ.get("QC_N_CLIPS", "3"))
           missing_pl = []
-          goal_miss = []
+          goal_miss, team_bad, hard = [], [], []
           for r in rows:
               p = Path(f"nhl_10k_qc/{r['away']}_at_{r['home']}_{r['clip_id']}/playlog.json")
               if str(r.get("status", "")).startswith("ok") and not p.exists():
                   missing_pl.append(str(p))
               if str(r.get("nhl_type", "")).lower() == "goal" and not r.get("has_goal"):
                   goal_miss.append(r.get("clip_id"))
-          if len(ok) < need or len(rows) < need or missing_pl or goal_miss:
+              if r.get("nhl_side") in ("HOME", "AWAY") and r.get("has_goal"):
+                  if r.get("nhl_side") not in (r.get("goal_teams") or []):
+                      team_bad.append((r.get("clip_id"), r.get("nhl_side"), r.get("goal_teams")))
+              if any(f.get("severity") == "hard" for f in (r.get("qc_flags") or [])):
+                  hard.append(r.get("clip_id"))
+          if len(ok) < need or len(rows) < need or missing_pl or goal_miss or team_bad or hard:
               raise SystemExit(
-                  f"QC not 100%: ok={len(ok)}/{need} missing_playlogs={missing_pl} goal_miss={goal_miss}"
+                  f"QC not 100%: ok={len(ok)}/{need} missing_playlogs={missing_pl} "
+                  f"goal_miss={goal_miss} team_bad={team_bad} hard={hard}"
               )
           PY
 

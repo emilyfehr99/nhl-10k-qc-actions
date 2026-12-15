@@ -810,8 +810,15 @@ def detect_events(
                             y_ap = float(prev_row.iloc[0]["foot_y_ft"])
                             crossed = (agx > 0 and x_ap <= 25.0 and x_a > 25.0) or (agx < 0 and x_ap >= -25.0 and x_a < -25.0)
                     deep_already = (agx > 0 and x_a >= 45.0) or (agx < 0 and x_a <= -45.0)
-                    # Crosby OT: puck already OZ (rim/teleport) while skater crosses blue with possession
-                    if not (crossed or (deep_already and d_pk <= 18.0)):
+                    # Prior foot must be NZ / just outside blue — kills false entries when a skater is
+                    # already parked deep OZ / behind the net (GT CHI@FLA clip1: HOME @ x≈-94 → fake ENTRY).
+                    prev_nz_side = (agx > 0 and x_ap <= 28.0) or (agx < 0 and x_ap >= -28.0)
+                    # Behind or on the goal line is never a blue-line carry-in
+                    if abs(x_a) >= 86.0 or abs(x_ap) >= 86.0:
+                        continue
+                    # Crosby OT: puck already OZ while skater crosses blue with possession.
+                    # deep_already alone is insufficient — requires NZ-side prior foot.
+                    if not (crossed or (deep_already and prev_nz_side and d_pk <= 18.0)):
                         continue
                     if abs(y_a) > 38.0:
                         continue

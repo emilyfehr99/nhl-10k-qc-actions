@@ -119,6 +119,16 @@ def qc_clip(
         if off:
             _flag(flags, clip_id, game_id, "zone_x_not_blueline", off, 0, "refine",
                   "blue-line interpolation failed")
+        # Skater-carry false entry: both endpoints already deep OZ / behind net (never crossed blue)
+        if {"x_start_ft", "x_end_ft"}.issubset(ze.columns):
+            behind = ze[
+                (ze["event"] == "ZONE_ENTRY")
+                & (ze["x_start_ft"].abs() >= 86.0)
+                & (ze["x_end_ft"].abs() >= 86.0)
+            ]
+            if len(behind):
+                _flag(flags, clip_id, game_id, "zone_entry_behind_net", len(behind), 0, "hard",
+                      "ZONE_ENTRY while skater stayed |x|>=86 (not a blue-line carry)")
 
     oob = ev[(ev[["x_start_ft", "x_end_ft"]].abs() > 100).any(axis=1)
              | (ev[["y_start_ft", "y_end_ft"]].abs() > 42.5).any(axis=1)]

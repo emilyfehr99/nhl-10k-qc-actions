@@ -95,24 +95,35 @@ def pick_clips(n: int):
             continue
         home = str(pbp.get("homeTeam", {}).get("abbrev", "HOME"))
         away = str(pbp.get("awayTeam", {}).get("abbrev", "AWAY"))
+        home_id = pbp.get("homeTeam", {}).get("id")
+        away_id = pbp.get("awayTeam", {}).get("id")
         for play in pbp.get("plays", []):
             det = play.get("details") if isinstance(play.get("details"), dict) else {}
             cid = det.get("highlightClip")
             if not cid:
                 continue
             typ = str(play.get("typeDescKey") or "")
+            owner = det.get("eventOwnerTeamId")
+            nhl_side = None
+            if owner is not None and home_id is not None and away_id is not None:
+                if int(owner) == int(home_id):
+                    nhl_side = "HOME"
+                elif int(owner) == int(away_id):
+                    nhl_side = "AWAY"
             row = {
                 "game_id": gid,
                 "clip_id": int(cid),
                 "home": home,
                 "away": away,
                 "nhl_type": typ,
+                "nhl_side": nhl_side,
                 "period": play.get("periodDescriptor", {}).get("number"),
                 "time": play.get("timeInPeriod"),
                 "x": det.get("xCoord"),
                 "y": det.get("yCoord"),
                 "zone": det.get("zoneCode"),
                 "shotType": det.get("shotType"),
+                "home_defending_side": play.get("homeTeamDefendingSide"),
             }
             pri = 0 if typ == "goal" else (1 if typ == "shot-on-goal" else 2)
             out.append((pri, row))
@@ -159,6 +170,7 @@ def find_cache(clip_dir: Path, cache: Path) -> Path | None:
 def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str):
     """Recompute events+analytics from tracked CSVs (authoritative vs live-filter)."""
     import pandas as pd
+    import qc as QC
 
     pl_f = cdir / "players_tracked.csv"
     if not pl_f.exists():
@@ -193,7 +205,9 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str):
     analytics = EV.compute_clip_analytics(pl, pks, ev, fps=fps, home_team=home, away_team=away)
     (clip_dir / "analytics.json").write_text(json.dumps(analytics, indent=2))
     (cdir / "analytics.json").write_text(json.dumps(analytics, indent=2))
-    return ev, analytics
+    flags = QC.qc_clip(pl, pkr, pks, ev, game_id=None, clip_id=None)
+    (clip_dir / "qc_flags.json").write_text(json.dumps(flags, indent=2, default=str))
+    return ev, analytics, flags
 
 
 def run_render(cmd: list[str], env: dict, log_path: Path, timeout_s: float) -> tuple[int, bool]:
@@ -314,7 +328,7 @@ def main():
             continue
 
         try:
-            ev, analytics = build_events_from_cache(cdir, clip_dir, home, away)
+            ev, analytics, flags = build_events_from_cache(cdir, clip_dir, home, away)
         except Exception as e:
             print(f"[qc] FAIL {cid} events_err={type(e).__name__}: {e}", flush=True)
             reports.append({**c, "status": "events_fail", "elapsed_s": elapsed, "n_events": 0, "err": str(e)[:200]})
@@ -324,12 +338,31 @@ def main():
         (clip_dir / "playlog.json").write_text(json.dumps(lines, indent=2, default=str))
 
         has_goal = any(str(r.get("event", "")) == "GOAL" for _, r in ev.iterrows()) if len(ev) else False
+        goal_teams = [
+            str(r.get("team", ""))
+            for _, r in ev.iterrows()
+            if str(r.get("event", "")) == "GOAL"
+        ] if len(ev) else []
+        nhl_side = c.get("nhl_side")
         nhl_goal_miss = str(c.get("nhl_type", "")).lower() == "goal" and not has_goal
+        team_mismatch = (
+            str(c.get("nhl_type", "")).lower() == "goal"
+            and nhl_side in ("HOME", "AWAY")
+            and has_goal
+            and nhl_side not in goal_teams
+        )
+        hard_flags = [f for f in flags if f.get("severity") == "hard"]
 
         overlay_ok = (not SKIP_RENDER) and rc == 0 and out_mp4.exists()
         if nhl_goal_miss:
             status = "goal_miss"
             print(f"[qc] FAIL {cid} nhl=goal but no GOAL event in play-log", flush=True)
+        elif team_mismatch:
+            status = "team_mismatch"
+            print(f"[qc] FAIL {cid} GOAL team={goal_teams} NHL side={nhl_side}", flush=True)
+        elif hard_flags:
+            status = "qc_hard_fail"
+            print(f"[qc] FAIL {cid} hard flags={[f.get('check') for f in hard_flags]}", flush=True)
         elif SKIP_RENDER and rc == 0:
             status = "ok"
         elif overlay_ok:
@@ -359,6 +392,9 @@ def main():
             "elapsed_s": elapsed,
             "n_events": int(len(ev)),
             "has_goal": has_goal,
+            "goal_teams": goal_teams,
+            "nhl_side": nhl_side,
+            "qc_flags": flags,
             "playlog": lines,
             "overlay": str(out_mp4) if out_mp4.exists() else None,
             "analytics_teams": {
@@ -370,11 +406,12 @@ def main():
 
     (QC / "qc_report.json").write_text(json.dumps(reports, indent=2, default=str))
     ok = [r for r in reports if str(r.get("status", "")).startswith("ok")]
-    goal_miss = [r for r in reports if r.get("status") == "goal_miss"]
-    print(f"[qc] DONE ok={len(ok)}/{len(reports)} goal_miss={len(goal_miss)} → {QC / 'qc_report.json'}", flush=True)
-    if goal_miss or len(ok) < len(reports) or len(reports) < N_CLIPS:
+    bad = [r for r in reports if not str(r.get("status", "")).startswith("ok")]
+    print(f"[qc] DONE ok={len(ok)}/{len(reports)} bad={[r.get('clip_id') for r in bad]} → {QC / 'qc_report.json'}", flush=True)
+    if bad or len(ok) < len(reports) or len(reports) < N_CLIPS:
         raise SystemExit(
-            f"QC incomplete: ok={len(ok)}/{max(len(reports), N_CLIPS)} goal_miss={[r.get('clip_id') for r in goal_miss]}"
+            f"QC incomplete: ok={len(ok)}/{max(len(reports), N_CLIPS)} "
+            f"bad={[(r.get('clip_id'), r.get('status')) for r in bad]}"
         )
 
 
