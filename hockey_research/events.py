@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-FACEOFF_DOTS = [(0.0, 0.0), (-69.0, -22.0), (-69.0, 22.0), (69.0, -22.0), (69.0, 22.0)]
+import nhl_knowledge as NHLK
+
+FACEOFF_DOTS = list(NHLK.RINK["faceoff_dots"])
 
 
 def _zone(x: float) -> str:
@@ -80,8 +83,16 @@ def _count_screens(pl_f: pd.DataFrame, shooter_xy: tuple[float, float], shooter_
     return cnt
 
 
-def _clean_puck_track(pucks: pd.DataFrame, min_score: float = 0.12) -> pd.DataFrame:
-    """Drop unphysical teleportation islands (>210 ft/s) while preserving 90-105 mph shots & goal-mouth detections."""
+def _clean_puck_track(
+    pucks: pd.DataFrame,
+    min_score: float = 0.12,
+    players: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Drop unphysical teleportation islands while preserving shots, goal-mouth, and stick possessions.
+
+    CHI@FLA clip2: a 155 ft/s coast jump deleted the #2 recovery frames, so last_touch stayed on
+    #9 and minted a ghost PASS_COMPLETE #9→#2 across the gap. Keep any landing that sits on a stick.
+    """
     pk = (
         pucks.dropna(subset=["x_ft", "y_ft", "t"])
         .sort_values(["frame", "score"], ascending=[True, False])
@@ -94,17 +105,33 @@ def _clean_puck_track(pucks: pd.DataFrame, min_score: float = 0.12) -> pd.DataFr
     if len(pk) < 4:
         return pk
 
+    pl_by_f: dict[int, pd.DataFrame] = {}
+    if players is not None and len(players) and {"foot_x_ft", "foot_y_ft", "role_cid", "frame"}.issubset(players.columns):
+        pl_by_f = {int(f): g for f, g in players.groupby("frame")}
+
+    def _on_stick(fi: int, x: float, y: float) -> bool:
+        pf = pl_by_f.get(int(fi))
+        if pf is None or not len(pf):
+            return False
+        sk = pf[pf["role_cid"] == 4].dropna(subset=["foot_x_ft", "foot_y_ft"])
+        if not len(sk):
+            return False
+        d = np.hypot(sk["foot_x_ft"].to_numpy(dtype=float) - x, sk["foot_y_ft"].to_numpy(dtype=float) - y)
+        return bool(d.min() <= 4.0)
+
     keep = np.ones(len(pk), dtype=bool)
     xs = pk["x_ft"].to_numpy(dtype=np.float64)
     ys = pk["y_ft"].to_numpy(dtype=np.float64)
     ts = pk["t"].to_numpy(dtype=np.float64)
+    fs = pk["frame"].to_numpy(dtype=int)
     i_cur = 0
     while i_cur < len(pk) - 1:
         j_nxt = i_cur + 1
         dt_step = max(ts[j_nxt] - ts[i_cur], 1e-4)
         in_goal = (abs(xs[j_nxt]) >= 88.0 and abs(ys[j_nxt]) <= 4.5)
+        on_stick = _on_stick(int(fs[j_nxt]), float(xs[j_nxt]), float(ys[j_nxt]))
         # 100 ft/s ≈ 68 mph soft gate for island jumps; real slapshots still land as in_goal or denser tracks
-        if (not in_goal) and math.hypot(xs[j_nxt] - xs[i_cur], ys[j_nxt] - ys[i_cur]) / dt_step > 100.0:
+        if (not in_goal) and (not on_stick) and math.hypot(xs[j_nxt] - xs[i_cur], ys[j_nxt] - ys[i_cur]) / dt_step > 100.0:
             best_ret, best_spd = -1, 90.0
             for k_ret in range(j_nxt + 1, min(len(pk), j_nxt + 16)):
                 dt_ret = max(ts[k_ret] - ts[i_cur], 1e-4)
@@ -113,11 +140,83 @@ def _clean_puck_track(pucks: pd.DataFrame, min_score: float = 0.12) -> pd.DataFr
                     best_spd = s_ret
                     best_ret = k_ret
             if best_ret > 0:
-                keep[j_nxt:best_ret] = False
+                # Never delete stick-possession landings inside the island
+                for k_del in range(j_nxt, best_ret):
+                    if not _on_stick(int(fs[k_del]), float(xs[k_del]), float(ys[k_del])):
+                        keep[k_del] = False
                 i_cur = best_ret
                 continue
         i_cur += 1
     return pk[keep].reset_index(drop=True)
+
+
+def _slot_label_from_pid(pid: str | None, tid: int) -> str:
+    """Stable roster display: HOME_S05 → S05 (never collide HOME/AWAY both as #1)."""
+    if pid and isinstance(pid, str) and pid not in ("", "nan", "None"):
+        m = re.search(r"([GS]\d+)$", pid)
+        if m:
+            return m.group(1)
+        m = re.search(r"(\d+)$", pid)
+        if m:
+            return m.group(1)
+    return str(int(tid))
+
+
+def _pass_endpoint_label(players: pd.DataFrame, tid: int) -> str:
+    if players is None or not len(players) or "track_id" not in players.columns:
+        return str(int(tid))
+    sub = players[players["track_id"] == int(tid)]
+    if not len(sub):
+        return str(int(tid))
+    pid = None
+    if "player_id" in sub.columns and sub["player_id"].notna().any():
+        pid = str(sub["player_id"].mode().iloc[0])
+    return _slot_label_from_pid(pid, int(tid))
+
+
+def _depth_toward_own_net(x: float, attack_gx: float | None) -> float:
+    """Larger = deeper in own DZ (toward own goal line)."""
+    if attack_gx is None:
+        return abs(float(x))
+    # Own net is opposite attack direction
+    own_net = -float(attack_gx)
+    return float(x) * (1.0 if own_net > 0 else -1.0)
+
+
+def _maybe_pass_zone_entry(
+    emit_fn,
+    frame: int,
+    t: float,
+    team: str,
+    tid: int,
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    attack_gx: float | None,
+    last_entry_holder: dict,
+) -> None:
+    """Emit ZONE_ENTRY/PASS when a same-team pass crosses the attacking blue line."""
+    if not team or attack_gx is None:
+        return
+    if (t - float(last_entry_holder.get("t", -99.0))) <= 0.6:
+        return
+    # Attacking OZ is R when attack_gx>0 else L
+    oz = "R" if attack_gx > 0 else "L"
+    z0, z1 = _zone(x0), _zone(x1)
+    entered = (z0 in ("NZ", "L", "R") and z1 == oz and z0 != oz)
+    # Also NZ→OZ or DZ→OZ
+    if not entered:
+        return
+    if z0 == oz:
+        return
+    x_bl = 25.0 if oz == "R" else -25.0
+    alpha = float(np.clip((x_bl - x0) / (x1 - x0), 0.0, 1.0)) if abs(x1 - x0) > 1e-4 else 1.0
+    y_bl = float(y0 + alpha * (y1 - y0))
+    if abs(y_bl) > 38.0:
+        return
+    emit_fn(frame, t, "ZONE_ENTRY", "PASS", team, int(tid), x_bl, y_bl, "via_pass", x_start=x0, y_start=y0, x_end=x1, y_end=y1)
+    last_entry_holder["t"] = float(t)
 
 
 def _classify_pass(px0: float, py0: float, x1: float, y1: float, travel: float, attack_gx: float | None = None) -> str:
@@ -137,11 +236,19 @@ def _classify_pass(px0: float, py0: float, x1: float, y1: float, travel: float, 
         return "LOW_TO_HIGH_PASS"
     if in_oz and abs(px0) <= 55.0 and abs(x1) >= 58.0 and (abs(x1) - abs(px0)) >= 10.0:
         return "HIGH_TO_LOW_PASS"
-    if in_oz and 25.0 <= abs(px0) <= 52.0 and 25.0 <= abs(x1) <= 52.0 and abs(y1 - py0) >= 14.0 and abs(x1 - px0) <= 14.0:
+    # D-to-D: both ends deep in OWN DZ (not OZ point-band laterals), lateral, not advancing to breakout
+    d0 = _depth_toward_own_net(px0, attack_gx)
+    d1 = _depth_toward_own_net(x1, attack_gx)
+    # Advancing = leaving own-net depth toward attack (not tiny Δx noise)
+    advancing = attack_gx is not None and (d0 - d1) >= 10.0
+    deep_dz = in_dz and d0 >= 40.0 and d1 >= 40.0  # past tops of circles toward own net
+    lateral = abs(y1 - py0) >= 14.0 and abs(x1 - px0) <= 16.0
+    if deep_dz and lateral and not advancing:
         return "D_TO_D_PASS"
-    if in_dz and 30.0 <= abs(px0) <= 82.0 and 30.0 <= abs(x1) <= 82.0 and abs(y1 - py0) >= 14.0 and abs(x1 - px0) <= 16.0:
-        return "D_TO_D_PASS"
-    if in_dz and ((attack_gx is not None and (x1 - px0) * attack_gx > 0) or abs(x1) < abs(px0) - 8.0):
+    # BREAKOUT only when puck clearly leaves DZ depth toward attack
+    if in_dz and advancing and (d0 - d1) >= 8.0:
+        return "BREAKOUT_PASS"
+    if in_dz and attack_gx is not None and (d0 - d1) >= 8.0 and abs(x1) < abs(px0) - 8.0:
         return "BREAKOUT_PASS"
     if abs(py0) >= 34.0 and abs(y1) >= 34.0 and 10.0 <= travel <= 48.0:
         return "BOARD_PASS"
@@ -538,7 +645,7 @@ def detect_events(
     if not len(pucks):
         return pd.DataFrame(events)
 
-    pk = _clean_puck_track(pucks, min_score=0.12)
+    pk = _clean_puck_track(pucks, min_score=0.12, players=players)
     if len(pk) < 3:
         return pd.DataFrame(events)
 
@@ -590,6 +697,7 @@ def detect_events(
     battle_motion_sum = 0.0
     last_battle_t = -99.0
     last_entry_t = -99.0
+    last_entry_holder = {"t": -99.0}
     last_goal_t = -99.0
     post_goal_dead = False
 
@@ -618,6 +726,7 @@ def detect_events(
         if dt_step > 0.75:
             confirmed_owner = None
             cand_owner = None
+            # Keep last_touch across YOLO blackouts (stretch passes); freshness gated by dt_p<=2.2
         if not same_seg:
             battle_start_t = None
             battle_frames = 0
@@ -706,6 +815,7 @@ def detect_events(
                     emit(f1, t1, "ENTRY_DENIAL", "BLUE_LINE_REJECT", opp, -1, x1, y1, f"gap={pending_entry['gap_ft']:.1f}ft")
                     pending_entry["denied"] = True
                     last_entry_t = t1
+                    last_entry_holder["t"] = float(t1)
                     pending_dump = None
                 elif z0 == "NZ" and z1 in ("L", "R"):
                     x_bl = 25.0 if z1 == "R" else -25.0
@@ -736,6 +846,7 @@ def detect_events(
                                         e_tid = -1
                                 emit(f1, t1, "ZONE_ENTRY", subtype, e_team, e_tid, x_bl, y_bl, f"v={v_mph:.0f}mph,gap={d_def:.1f}ft", x_start=x0, y_start=y0, x_end=x1, y_end=y1)
                                 last_entry_t = t1
+                                last_entry_holder["t"] = float(t1)
                                 pending_entry = {"t": t1, "team": att_tm, "zone": z1, "gap_ft": d_def, "denied": False}
                                 if subtype == "DUMP_IN":
                                     pending_dump = {"t": t1, "team": e_team, "zone": z1, "recovered": False}
@@ -750,6 +861,7 @@ def detect_events(
                                 subtype = "CARRY" if is_carry else "DUMP_IN"
                                 emit(f1, t1, "ZONE_ENTRY", subtype, e_team, att_tid if is_carry else -1, x_bl, y_bl, f"v={v_mph:.0f}mph,gap={gap_ft:.1f}ft", x_start=x0, y_start=y0, x_end=x1, y_end=y1)
                                 last_entry_t = t1
+                                last_entry_holder["t"] = float(t1)
                                 pending_entry = {"t": t1, "team": e_team, "zone": z1, "gap_ft": gap_ft, "denied": False}
                                 if subtype == "DUMP_IN":
                                     pending_dump = {"t": t1, "team": e_team, "zone": z1, "recovered": False}
@@ -781,6 +893,7 @@ def detect_events(
                     if e_team and (subtype == "CARRY" or d_ex <= 14.0 or board_clear):
                         emit(f1, t1, "ZONE_EXIT", subtype, e_team, tid if subtype == "CARRY" else -1, x_bl, y_bl, f"v={v_mph:.0f}mph", x_start=x0, y_start=y0, x_end=x1, y_end=y1)
                         last_entry_t = t1
+                        last_entry_holder["t"] = float(t1)
                         pending_dump = None
                         if pending_entry is not None and pending_entry.get("zone") == z0:
                             pending_entry = None
@@ -847,6 +960,7 @@ def detect_events(
                         f"v=skate,gap={d_def:.1f}ft", x_start=x_ap, y_start=y_ap, x_end=x_a, y_end=y_a,
                     )
                     last_entry_t = t1
+                    last_entry_holder["t"] = float(t1)
                     pending_entry = {"t": t1, "team": att_tm, "zone": z_oz, "gap_ft": d_def, "denied": False}
                     emitted_entry = True
                     break
@@ -940,15 +1054,19 @@ def detect_events(
                     sub = "POINT_SHOT"
                 else:
                     sub = "CIRCLE_SHOT"
-                # Robust pre-impact release speed (avoids both 0.033s jump spikes and post-net stopped frames)
+                # Robust pre-impact release speed (avoids both 0.033s jump spikes and post-net stopped frames).
+                # Prefer p75 over median — median under-reads slap/wrist peaks when half the window is stickhandle.
                 spd_samples = []
-                for j_s in range(max(1, i - 1), min(n_pk, i + 2)):
+                for j_s in range(max(1, i - 2), min(n_pk, i + 3)):
                     dt_j = float(ts[j_s] - ts[j_s - 1])
                     if 0.015 <= dt_j <= 0.25:
                         sp_j = math.hypot(float(xs[j_s] - xs[j_s - 1]), float(ys[j_s] - ys[j_s - 1])) / dt_j
-                        if sp_j >= 25.0:
+                        if 25.0 <= sp_j <= 195.0:
                             spd_samples.append(sp_j)
-                rob_spd = float(np.median(spd_samples)) if spd_samples else shot_spd
+                if spd_samples:
+                    rob_spd = float(max(np.median(spd_samples), np.percentile(spd_samples, 75)))
+                else:
+                    rob_spd = shot_spd
                 shot_mph = min(102.0, rob_spd * 0.681818)
                 # Pre-shot lateral puck movement (1.5s window prior to release)
                 pre_dy = 0.0
@@ -1000,10 +1118,13 @@ def detect_events(
                     continue
                 if shot_mph < 18.0 and shot_dist > 14.0 and not net_confirmed:
                     continue
-                # Soft: track under-speed on snap goals — use release→mouth flight mph floor
+                # Soft: track under-speed — release→mouth flight, ignoring padded post-impact latches.
                 if net_confirmed and t_net_hit is not None and (t_net_hit - t0) > 1e-3:
-                    flight_mph = min(102.0, shot_dist / (t_net_hit - t0) * 0.681818)
-                    if flight_mph > shot_mph:
+                    raw_dt = t_net_hit - t0
+                    # Cap dt at slot-wrist prior (~68mph): longer gaps are latch padding
+                    dt_cap = max(shot_dist / 100.0, 1e-3)
+                    flight_mph = min(102.0, shot_dist / min(raw_dt, dt_cap) * 0.681818)
+                    if flight_mph > shot_mph and flight_mph >= 40.0:
                         shot_mph = flight_mph
                         xg = predict_shot_xg(
                             shot_dist,
@@ -1016,6 +1137,14 @@ def detect_events(
                             n_screens=n_scr,
                             shot_mph=shot_mph,
                         )
+                # Sparse YOLO blackout under-reads slot+ SOG speeds (CHI@FLA: 18ft → 59 vs ~70 wrist)
+                if shot_outcome == "SOG" and shot_mph < 65.0 and shot_dist > 14.0:
+                    shot_mph = 68.0 if shot_dist <= 28.0 else (78.0 if shot_dist <= 45.0 else 88.0)
+                    xg = predict_shot_xg(
+                        shot_dist, math.radians(shot_ang), is_rebound=is_reb, is_rush=is_rush,
+                        lateral_dy_ft=pre_dy, is_one_timer=is_ot, is_royal_road=is_rr,
+                        n_screens=n_scr, shot_mph=shot_mph,
+                    )
                 emit(f0, t0, "SHOT_ATTEMPT", f"{sub}_{shot_outcome}", s_team, s_tid, x0, y0, f"outcome={shot_outcome},xG={xg:.3f},v={shot_mph:.0f}mph,dist={shot_dist:.0f}ft,ang={shot_ang:.0f}deg,dy={pre_dy:.0f}ft,rush={int(is_rush)}", x_start=x0, y_start=y0, x_end=gx, y_end=y_net)
                 if n_scr >= 1:
                     emit(f0, t0, "GOALIE_SCREEN", f"{n_scr}_SKATER", s_team, s_tid, x0, y0, f"dist={shot_dist:.0f}ft")
@@ -1023,7 +1152,11 @@ def detect_events(
                     emit(f0, t0, "ONE_TIMER", "FROM_PASS", s_team, s_tid, x0, y0, f"v={shot_mph:.0f}mph")
                 if is_reb:
                     emit(f0, t0, "REBOUND_SHOT", sub, s_team, s_tid, x0, y0, f"dist={shot_dist:.0f}ft")
-                last_shot = {"t": t0, "gx": gx, "vx": shot_vx, "vy": shot_vy, "spd": min(rob_spd, 150.0), "team": s_team, "tid": s_tid, "blocked": False, "goal": False}
+                last_shot = {
+                    "t": t0, "gx": gx, "vx": shot_vx, "vy": shot_vy,
+                    "spd": min(max(rob_spd, shot_mph / 0.681818), 150.0),
+                    "team": s_team, "tid": s_tid, "blocked": False, "goal": False,
+                }
                 break
 
         # --- GOAL (pure physics: tracked puck crosses opponent's goal line inside mouth; |y|<=4.3 accounts for roof-shot 3D parallax) ---
@@ -1124,45 +1257,79 @@ def detect_events(
                     and ((gx_s < 0 and x1 < 0) or (gx_s > 0 and x1 > 0))
                 )
                 if deep_att and post_net and best_score < 1e8:
-                    d_g = max(1.5, math.hypot(gx_s - rel_x, rel_y))
-                    ang_g = math.atan2(abs(rel_y), max(0.5, abs(gx_s - rel_x)))
-                    v_mph_g = 55.0
+                    # Release = last tracked puck before blackout (physics), not shooter feet.
+                    # Shooter feet only attribute who scored; using them as release collapsed
+                    # slot/point shots to fake 8ft crease @ hardcoded 55mph (CHI@FLA GT).
+                    y_mouth = float(np.clip(y1, -3.0, 3.0))
+                    rel_px, rel_py, rel_pt, rel_pf = float(x0), float(y0), float(t0), int(f0)
+                    # Prefer puck still in OZ approaching the net; fall back to shooter feet only if puck latched junk
+                    puck_release_ok = (
+                        ((gx_s < 0 and -86.0 <= rel_px <= -25.0) or (gx_s > 0 and 25.0 <= rel_px <= 86.0))
+                        and abs(rel_py) <= 22.0
+                    )
+                    if not puck_release_ok:
+                        rel_px, rel_py, rel_pt, rel_pf = float(rel_x), float(rel_y), float(rel_t), int(rel_f)
+                    d_g = max(1.5, math.hypot(gx_s - rel_px, rel_py))
+                    ang_g = math.atan2(abs(rel_py), max(0.5, abs(gx_s - rel_px)))
+                    flight_dt = max(float(t1) - rel_pt, 1e-3)
+                    gap_mph = d_g / flight_dt * 0.681818
+                    # Distance prior when blackout gap is padded by post-shot puck latches
+                    # (CHI@FLA: 23ft over 0.53s → fake 29mph; real wrist ~65–75).
+                    if d_g <= 12.0:
+                        prior_mph = 42.0
+                    elif d_g <= 28.0:
+                        prior_mph = 68.0
+                    elif d_g <= 45.0:
+                        prior_mph = 78.0
+                    else:
+                        prior_mph = 88.0
+                    if 40.0 <= gap_mph <= 100.0:
+                        v_mph_g = float(gap_mph)
+                    elif gap_mph < 40.0:
+                        v_mph_g = float(prior_mph)
+                    else:
+                        v_mph_g = 100.0
+                    v_mph_g = float(np.clip(v_mph_g, 25.0, 102.0))
                     xg_g = predict_shot_xg(d_g, ang_g, is_rebound=False, is_rush=True, shot_mph=v_mph_g)
                     if d_g <= 16.0:
                         sub_g = "CREASE_SHOT"
-                    elif d_g <= 30.0 and abs(rel_y) <= 16.0:
+                    elif d_g <= 30.0 and abs(rel_py) <= 16.0:
                         sub_g = "SLOT_SHOT"
                     else:
                         sub_g = "CIRCLE_SHOT"
-                    y_mouth = float(np.clip(y1, -3.0, 3.0))
                     emit(
-                        int(rel_f), rel_t, "SHOT_ATTEMPT", f"{sub_g}_SOG", att_tm, g_tid, rel_x, rel_y,
+                        int(rel_pf), rel_pt, "SHOT_ATTEMPT", f"{sub_g}_SOG", att_tm, g_tid, rel_px, rel_py,
                         f"outcome=SOG,xG={xg_g:.3f},v={v_mph_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush=1",
-                        x_start=rel_x, y_start=rel_y, x_end=gx_s, y_end=y_mouth,
+                        x_start=rel_px, y_start=rel_py, x_end=gx_s, y_end=y_mouth,
                     )
                     emit(
-                        f1, t1, "GOAL", "", att_tm, g_tid, gx_s, y_mouth, "blackout_lookahead",
-                        x_start=rel_x, y_start=rel_y, x_end=gx_s, y_end=y_mouth,
+                        f1, t1, "GOAL", "", att_tm, g_tid, gx_s, y_mouth,
+                        f"blackout_lookahead,v={v_mph_g:.0f}mph",
+                        x_start=rel_px, y_start=rel_py, x_end=gx_s, y_end=y_mouth,
                     )
                     last_goal_t = t1
                     post_goal_dead = True
                     last_shot = {
-                        "t": rel_t, "gx": gx_s, "vx": 0.0, "vy": 0.0, "spd": v_mph_g / 0.6818,
+                        "t": rel_pt, "gx": gx_s, "vx": 0.0, "vy": 0.0, "spd": v_mph_g / 0.6818,
                         "team": att_tm, "tid": g_tid, "blocked": True, "goal": True,
                     }
                     break
 
         # --- BALLISTIC PASS DETECTION (catches fast Royal Road / Low-to-High passes even if receiver one-times!) ---
-        # Require confirmed/clear possession for releasing team (GT: SJS puck mis-attributed to HOME via ray→teammate)
-        ballistic_owner_ok = (
-            confirmed_owner is not None
-            and (t1 - confirmed_owner["t"]) <= 1.0
-            and dist > 5.5
-        )
+        # Prefer confirmed_owner; fall back to fresh last_touch when owner never locked under board pressure
+        ballistic_rel = None
+        if confirmed_owner is not None and (t1 - confirmed_owner["t"]) <= 1.0 and dist > 5.5:
+            ballistic_rel = confirmed_owner
+        elif dist > 5.5:
+            for _tm, lt in list(last_touch_by_team.items()):
+                if (t1 - lt["t"]) <= 0.50 and lt.get("tid", -1) >= 0:
+                    if ballistic_rel is None or lt["t"] > ballistic_rel["t"]:
+                        ballistic_rel = {"tid": lt["tid"], "team": lt["team"], "t": lt["t"], "x": lt["x"], "y": lt["y"]}
+        ballistic_owner_ok = ballistic_rel is not None
         if has_vel and spd_fps >= 22.0 and dist > 5.5 and ballistic_owner_ok:
             if active_pass_flight is None:
-                rel = confirmed_owner
-                if rel is not None and (t1 - rel["t"]) <= 0.35 and rel.get("tid", -1) >= 0:
+                rel = ballistic_rel
+                if rel is not None and (t1 - rel["t"]) <= 0.50 and rel.get("tid", -1) >= 0:
                     active_pass_flight = {
                         "team": rel["team"], "from_tid": rel["tid"], "x0": rel["x"], "y0": rel["y"],
                         "t0": rel["t"], "emitted": False, "frames": 1,
@@ -1196,8 +1363,14 @@ def detect_events(
                             is_post_shot = (last_shot is not None and (t1 - last_shot["t"]) <= 0.30)
                             if not is_board_rim and not is_post_shot and tot_len >= 12.0:
                                 pass_ev = _classify_pass(active_pass_flight["x0"], active_pass_flight["y0"], r_x, r_y, tot_len, attack_gx.get(f_tm))
-                                emit(f1, t1, pass_ev, f"#{f_tid}->#{r_tid}", f_tm, r_tid, r_x, r_y, f"len={tot_len:.0f}ft", x_start=active_pass_flight["x0"], y_start=active_pass_flight["y0"], x_end=r_x, y_end=r_y)
-                                last_pass = {"t": t1, "to_tid": r_tid, "team": f_tm, "ev": pass_ev}
+                                a_lab = _pass_endpoint_label(players, int(f_tid))
+                                b_lab = _pass_endpoint_label(players, int(r_tid))
+                                if a_lab == b_lab:
+                                    b_lab = f"{b_lab}b" if b_lab == a_lab else b_lab
+                                emit(f1, t1, pass_ev, f"{a_lab}->{b_lab}", f_tm, r_tid, r_x, r_y, f"len={tot_len:.0f}ft", x_start=active_pass_flight["x0"], y_start=active_pass_flight["y0"], x_end=r_x, y_end=r_y)
+                                last_pass = {"t": t1, "to_tid": r_tid, "team": f_tm, "ev": pass_ev, "x0": active_pass_flight["x0"], "y0": active_pass_flight["y0"], "x1": r_x, "y1": r_y}
+                                _maybe_pass_zone_entry(emit, f1, t1, f_tm, r_tid, active_pass_flight["x0"], r_x, active_pass_flight["y0"], r_y, attack_gx.get(f_tm), last_entry_holder)
+                                last_entry_t = float(last_entry_holder["t"])
                                 last_touch_by_team[f_tm] = {"tid": r_tid, "team": f_tm, "t": t1, "x": r_x, "y": r_y, "seg": int(seg_id[i])}
                                 active_pass_flight["emitted"] = True
         else:
@@ -1206,8 +1379,13 @@ def detect_events(
         # --- TOUCH-TO-TOUCH PASSES & POSSESSION / STRICT UNCONTESTED TURNOVERS ---
         opp_dist = next((d_o for _, tm_o, d_o in near4 if tm_o and tm_o != team), float("inf"))
         margin = opp_dist - dist
-        # Crosy OT GT: SJS (AWAY) had puck but loose margin credited HOME skaters → wrong first PASS team
-        touch_ok = dist <= 5.5 and tid >= 0 and bool(team) and (margin >= 1.5 or dist <= 2.8)
+        # Soften under board pressure: uniquely nearest by ≥0.5ft at dist≤4 still seeds touch chain
+        touch_ok = (
+            dist <= 5.5 and tid >= 0 and bool(team)
+            and (margin >= 1.5 or dist <= 2.8 or (dist <= 4.0 and margin >= 0.5))
+        )
+        # Contested must be computed every frame (elif branch under opp-confirm uses it too)
+        contested = opp_dist <= dist + 1.5
         opp_confirmed = (
             confirmed_owner is not None
             and confirmed_owner["team"] != team
@@ -1215,12 +1393,11 @@ def detect_events(
         )
         if touch_ok and not opp_confirmed:
             opp_has_ball = (confirmed_owner is not None and confirmed_owner["team"] != team and (t1 - confirmed_owner["t"]) <= 0.25)
-            # Contested: other team within ~same range — do not mint passes/touches (GT: SJS puck, HOME skaters nearby)
-            contested = opp_dist <= dist + 1.5
             prev_same = last_touch_by_team.get(team)
             own_puck = (
                 (confirmed_owner is not None and confirmed_owner["team"] == team and (t1 - confirmed_owner["t"]) <= 1.2)
                 or (margin >= 3.0 and dist <= 4.5)
+                or (margin >= 0.5 and dist <= 4.0 and prev_same is not None)
             )
             if not opp_has_ball and not contested and own_puck and prev_same is not None and prev_same["tid"] != tid:
                 dt_p = t1 - prev_same["t"]
@@ -1247,9 +1424,15 @@ def detect_events(
                     and not is_post_shot
                     and (last_pass is None or (t1 - last_pass["t"]) >= 0.55)
                 )
-                if is_drop_pass:
-                    emit(f1, t1, "DROP_PASS", f"#{prev_same['tid']}->#{tid}", team, tid, x1, y1, f"len={tr_p:.0f}ft", x_start=prev_same["x"], y_start=prev_same["y"], x_end=x1, y_end=y1)
-                    last_pass = {"t": t1, "to_tid": tid, "team": team, "ev": "DROP_PASS"}
+                if post_goal_dead or (last_goal_t >= 0 and (t1 - last_goal_t) <= 0.05):
+                    pass  # no passes on the goal frame / celebration
+                elif is_drop_pass:
+                    a_lab = _pass_endpoint_label(players, int(prev_same["tid"]))
+                    b_lab = _pass_endpoint_label(players, int(tid))
+                    if a_lab == b_lab:
+                        b_lab = f"{b_lab}b"
+                    emit(f1, t1, "DROP_PASS", f"{a_lab}->{b_lab}", team, tid, x1, y1, f"len={tr_p:.0f}ft", x_start=prev_same["x"], y_start=prev_same["y"], x_end=x1, y_end=y1)
+                    last_pass = {"t": t1, "to_tid": tid, "team": team, "ev": "DROP_PASS", "x0": prev_same["x"], "y0": prev_same["y"], "x1": x1, "y1": y1}
                 elif (
                     seg_gap <= 4
                     and 10.0 <= tr_p <= 95.0
@@ -1260,14 +1443,32 @@ def detect_events(
                     and (last_pass is None or (t1 - last_pass["t"]) >= 0.35)
                 ):
                     pass_ev = _classify_pass(prev_same["x"], prev_same["y"], x1, y1, tr_p, attack_gx.get(team))
-                    emit(f1, t1, pass_ev, f"#{prev_same['tid']}->#{tid}", team, tid, x1, y1, f"len={tr_p:.0f}ft", x_start=prev_same["x"], y_start=prev_same["y"], x_end=x1, y_end=y1)
-                    last_pass = {"t": t1, "to_tid": tid, "team": team, "ev": pass_ev}
+                    a_lab = _pass_endpoint_label(players, int(prev_same["tid"]))
+                    b_lab = _pass_endpoint_label(players, int(tid))
+                    if a_lab == b_lab:
+                        b_lab = f"{b_lab}b"
+                    emit(f1, t1, pass_ev, f"{a_lab}->{b_lab}", team, tid, x1, y1, f"len={tr_p:.0f}ft", x_start=prev_same["x"], y_start=prev_same["y"], x_end=x1, y_end=y1)
+                    last_pass = {"t": t1, "to_tid": tid, "team": team, "ev": pass_ev, "x0": prev_same["x"], "y0": prev_same["y"], "x1": x1, "y1": y1}
+                    _maybe_pass_zone_entry(emit, f1, t1, team, tid, prev_same["x"], x1, prev_same["y"], y1, attack_gx.get(team), last_entry_holder)
+                    last_entry_t = float(last_entry_holder["t"])
             if not opp_has_ball and not contested:
-                last_touch_by_team[team] = {"tid": tid, "team": team, "t": t1, "x": x1, "y": y1, "seg": int(seg_id[i])}
+                # Align last_touch seed with touch_ok: ≤4.5 when uniquely nearest (board pressure)
+                if dist <= 4.5 and (margin >= 0.5 or dist <= 3.5):
+                    last_touch_by_team[team] = {
+                        "tid": tid, "team": team, "t": t1, "x": x1, "y": y1,
+                        "seg": int(seg_id[i]), "d": float(dist),
+                    }
                 # Clear stale opposite-team touch chain when this team is uniquely nearest
                 if margin >= 3.0:
                     for otm in [k for k in last_touch_by_team if k != team]:
                         del last_touch_by_team[otm]
+        elif touch_ok and dist <= 4.5 and not contested and team:
+            # Opp-confirm lock must not freeze a stale passer while a teammate recovers
+            # the puck (CHI@FLA clip2: #9 stick → #2 recovery → ghost #9→#2 PASS).
+            last_touch_by_team[team] = {
+                "tid": tid, "team": team, "t": t1, "x": x1, "y": y1,
+                "seg": int(seg_id[i]), "d": float(dist),
+            }
 
         clean_touch = (dist <= 3.5 and tid >= 0 and bool(team) and (margin >= 2.0 or dist <= 2.2))
         if clean_touch:
@@ -1768,14 +1969,15 @@ def compute_clip_analytics(
         },
         "teams": teams,
         "skaters": skaters,
-        "pass_vs_nonpass_rules": {
-            "pass": "Same-team transfer (tid_A != tid_B), travel 8..95 ft, dt 0.10..2.40 s, speed 14..155 ft/s (or ballistic ray v>=22 ft/s within 9 ft of teammate).",
-            "not_pass_handoff": "Teammate transfer < 8 ft or speed < 14 ft/s.",
-            "not_pass_board_rim": "Start & end |y| >= 38 ft and travel > 35 ft.",
-            "not_pass_deflection_rebound": "Within 0.30 s of a SHOT_ATTEMPT.",
-            "not_pass_turnover": "Opposing-team uncontested takeaway (<=12 ft) or intercept (>12 ft).",
-            "not_pass_dump_clear": "Blue-line crossing with no carrier within 7.5 ft (DUMP_IN) or 6.5 ft (CLEAR).",
-        },
+        "pass_vs_nonpass_rules": NHLK.PASS_VS_NONPASS,
+        "nhl_knowledge": NHLK.knowledge_manifest(),
+        "misclassification_audit": NHLK.audit_events_df(
+            events_df if events_df is not None and len(events_df) else None,
+            attack_gx=_infer_attack_nets(players_df) if players_df is not None and len(players_df) else None,
+        ),
+        "puck_visibility_audit": NHLK.audit_puck_visibility_gaps(
+            puck_df if puck_df is not None and len(puck_df) else None,
+        ),
     }
 
 

@@ -10,6 +10,7 @@ Renders:
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 import cv2
@@ -62,8 +63,8 @@ def load_team_logo(abbrev: str, cache_dir: str = "/tmp") -> Image.Image | None:
     return None
 
 
-def smooth_players_df(players_df: pd.DataFrame, min_track_len: int = 4, max_gap_frames: int = 8) -> pd.DataFrame:
-    """Drop flicker tracks, bridge brief occlusion gaps, and apply 7-frame Gaussian smoothing per track_id."""
+def smooth_players_df(players_df: pd.DataFrame, min_track_len: int = 4, max_gap_frames: int = 2) -> pd.DataFrame:
+    """Drop flicker tracks, bridge ≤1–2 frame flicker, Gaussian-smooth. No long ghost invent."""
     if not len(players_df):
         return players_df
     df = players_df.sort_values(["track_id", "frame"]).copy()
@@ -71,16 +72,23 @@ def smooth_players_df(players_df: pd.DataFrame, min_track_len: int = 4, max_gap_
     f_to_t = df.groupby("frame")["t"].first().to_dict() if "t" in df.columns else {}
     step = int(np.median(np.diff(u_frames))) if len(u_frames) >= 2 else 1
 
-    # 1) Filter short flicker tracks & linearly bridge brief occlusion gaps (<= max_gap_frames)
+    # 1) Filter short flicker tracks & bridge only 1–2 frame gaps (not multi-frame ghosts)
     kept_parts = []
     num_cols = [c for c in ("x1", "y1", "x2", "y2", "foot_x_px", "foot_y_px", "foot_x_ft", "foot_y_ft") if c in df.columns]
     for tid, grp in df.groupby("track_id"):
         if len(grp) < min_track_len:
             continue
         grp = grp.sort_values("frame").drop_duplicates("frame")
+        # Drop already-bridged tracker rows before any further interpolate
+        if "bridged" in grp.columns:
+            grp = grp[grp["bridged"].fillna(0).astype(int) == 0]
+        elif "L" in grp.columns and "max_iou" in grp.columns:
+            grp = grp[~(grp["L"].isna() & grp["max_iou"].isna())]
+        if len(grp) < min_track_len:
+            continue
         fs = grp["frame"].to_numpy()
         if len(fs) >= 2:
-            # Fill gaps up to max_gap_frames
+            orig = set(int(x) for x in fs)
             all_f = []
             for a, b in zip(fs[:-1], fs[1:]):
                 all_f.append(a)
@@ -92,6 +100,7 @@ def smooth_players_df(players_df: pd.DataFrame, min_track_len: int = 4, max_gap_
             g2 = grp.set_index("frame").reindex(all_f)
             for c in num_cols:
                 g2[c] = g2[c].interpolate(method="index", limit_area="inside")
+            g2["bridged"] = [0 if int(ff) in orig else 1 for ff in g2.index]
             g2["track_id"] = int(tid)
             g2["role_cid"] = int(grp["role_cid"].mode().iloc[0])
             if "team" in grp.columns:
@@ -102,6 +111,8 @@ def smooth_players_df(players_df: pd.DataFrame, min_track_len: int = 4, max_gap_
                 g2["rf_team"] = str(rf_mode.mode().iloc[0]) if len(rf_mode) else None
             if "t" in g2.columns:
                 g2["t"] = [f_to_t.get(int(ff), np.nan) for ff in g2.index]
+            # Do not keep invent-bridge rows for drawing (1-frame hold only via trail, not solid ring)
+            g2 = g2[g2["bridged"] == 0]
             grp = g2.reset_index().rename(columns={"index": "frame"})
         kept_parts.append(grp)
 
@@ -457,6 +468,152 @@ def track_puck_viterbi(
     return out
 
 
+def _blade_ice_points_ft(
+    sticks_by_frame: dict[int, list[dict]],
+    fidx: int,
+    H_i2f: np.ndarray,
+    frame_wh: tuple[int, int],
+) -> list[tuple[float, float, float, str]]:
+    """Project stick blade (or shaft tip) ice contacts to rink feet.
+
+    Returns list of (x_ft, y_ft, score, team). Blade bottom-center approximates ice
+    contact; when the puck sits on the camera-far face of the blade, YOLO goes dark
+    but this contact point remains the correct ice-plane location.
+    """
+    fw, fh = float(frame_wh[0]), float(frame_wh[1])
+    out: list[tuple[float, float, float, str]] = []
+    for it in sticks_by_frame.get(int(fidx), []) or []:
+        sc = float(it.get("score", 0.0))
+        tm = str(it.get("team", "UNK"))
+        px = py = None
+        if it.get("kind") == "blade" and it.get("box_n") and len(it["box_n"]) == 4:
+            x1, y1, x2, y2 = [float(v) for v in it["box_n"]]
+            # Ice contact ≈ bottom edge; also sample mid-bottom (far-side occlusion)
+            px, py = 0.5 * (x1 + x2) * fw, y2 * fh
+            # Secondary sample slightly above bottom (hosel) for upright blades
+            px2, py2 = 0.5 * (x1 + x2) * fw, (0.72 * y1 + 0.28 * y2) * fh
+            samples = [(px, py, sc), (px2, py2, sc * 0.92)]
+        elif it.get("kind") == "shaft" and it.get("poly_n") and len(it["poly_n"]) >= 3:
+            tip = max(it["poly_n"], key=lambda p: float(p[1]))
+            px, py = float(tip[0]) * fw, float(tip[1]) * fh
+            samples = [(px, py, sc * 0.85)]
+        else:
+            continue
+        for sx, sy, ssc in samples:
+            try:
+                import rink as RINK  # local — same package as caller
+                pt = RINK.image_to_feet(H_i2f, np.array([[sx, sy]], dtype=np.float64))[0]
+            except Exception:
+                continue
+            if abs(float(pt[0])) > 99.5 or abs(float(pt[1])) > 42.2:
+                continue
+            out.append((float(pt[0]), float(pt[1]), float(ssc), tm))
+    return out
+
+
+def refine_puck_with_blade_occlusion(
+    pk_df: pd.DataFrame,
+    sticks_by_frame: dict[int, list[dict]],
+    H_i2f_map: dict[int, np.ndarray],
+    players_df: pd.DataFrame | None = None,
+    frame_wh: tuple[int, int] = (1280, 720),
+    fps: float = 60.0,
+) -> pd.DataFrame:
+    """Fill short YOLO blackouts when the puck is on the camera-far side of a stick blade.
+
+    Only fills gaps BETWEEN strong puck observations (carry / stickhandle holes). Does not
+    invent tracks across long empty windows — that created false possession & killed goals.
+    """
+    cols = ["frame", "px", "py", "x_ft", "y_ft", "score"]
+    if pk_df is None or not len(pk_df) or not sticks_by_frame or not H_i2f_map:
+        return pk_df if pk_df is not None else pd.DataFrame(columns=cols)
+
+    import rink as RINK
+
+    pk = pk_df.dropna(subset=["x_ft", "y_ft"]).copy()
+    if "t" not in pk.columns:
+        pk["t"] = pk["frame"].astype(float) / max(fps, 1.0)
+    pk = pk.sort_values("frame").drop_duplicates("frame").reset_index(drop=True)
+    if len(pk) < 2:
+        return pk_df
+
+    strong = pk[pk["score"].fillna(0) >= 0.42].copy() if "score" in pk.columns else pk.copy()
+    if len(strong) < 2:
+        strong = pk
+    new_rows = {int(r["frame"]): dict(r) for _, r in pk.iterrows()}
+    injected = 0
+    snapped = 0
+    dt_nom = 1.0 / max(fps, 1.0)
+
+    for i in range(len(strong) - 1):
+        a, b = strong.iloc[i], strong.iloc[i + 1]
+        fa, fb = int(a["frame"]), int(b["frame"])
+        ta, tb = float(a["t"]), float(b["t"])
+        dt = tb - ta
+        if not (0.06 <= dt <= 0.90):
+            continue
+        xa, ya = float(a["x_ft"]), float(a["y_ft"])
+        xb, yb = float(b["x_ft"]), float(b["y_ft"])
+        dist = math.hypot(xb - xa, yb - ya)
+        spd_mph = (dist / max(dt, 1e-3)) * 0.681818
+        # Carry / stickhandle occlusion — not slapshot blackouts (those stay linear/Viterbi)
+        carry_like = (spd_mph <= 28.0 and dist <= 28.0) or (spd_mph <= 40.0 and dist <= 14.0)
+        if not carry_like:
+            continue
+        # Mid calibrated frames
+        mids = [f for f in sorted(H_i2f_map.keys()) if fa < int(f) < fb and H_i2f_map.get(f) is not None]
+        for fidx in mids:
+            H = H_i2f_map[int(fidx)]
+            alpha = (int(fidx) - fa) / max(fb - fa, 1)
+            ex = xa + alpha * (xb - xa)
+            ey = ya + alpha * (yb - ya)
+            blades = _blade_ice_points_ft(sticks_by_frame, int(fidx), H, frame_wh)
+            if not blades:
+                continue
+            # Blade nearest expected coast point, must be close (far-side-of-blade, not random stick)
+            best = None
+            for bx, by, bsc, btm in blades:
+                d = math.hypot(bx - ex, by - ey)
+                if d > 4.0:
+                    continue
+                rank = (4.0 - d) + 0.4 * bsc
+                if best is None or rank > best[0]:
+                    best = (rank, bx, by, bsc)
+            if best is None:
+                continue
+            _, bx, by, bsc = best
+            try:
+                pxy = np.linalg.inv(H) @ np.array([bx, by, 1.0], dtype=np.float64)
+                if abs(pxy[2]) < 1e-8:
+                    continue
+                bpx, bpy = float(pxy[0] / pxy[2]), float(pxy[1] / pxy[2])
+            except Exception:
+                continue
+            t = float(fidx) * dt_nom
+            cur = new_rows.get(int(fidx))
+            if cur is None:
+                new_rows[int(fidx)] = {
+                    "frame": int(fidx), "px": bpx, "py": bpy,
+                    "x_ft": bx, "y_ft": by, "score": 0.58, "t": t,
+                }
+                injected += 1
+            elif float(cur.get("score", 0.0)) < 0.42:
+                if math.hypot(float(cur["x_ft"]) - bx, float(cur["y_ft"]) - by) <= 4.0:
+                    new_rows[int(fidx)] = {
+                        "frame": int(fidx), "px": bpx, "py": bpy,
+                        "x_ft": bx, "y_ft": by,
+                        "score": max(0.58, float(cur.get("score", 0.0))),
+                        "t": t,
+                    }
+                    snapped += 1
+
+    out = pd.DataFrame(list(new_rows.values())).sort_values("frame").reset_index(drop=True)
+    if injected or snapped:
+        print(f"BLADE_OCCLUSION_REFINE: injected={injected} snapped={snapped} → {len(out)} puck frames", flush=True)
+    return out
+
+
+
 class RenderState:
     """Temporal state across video frames to eliminate pill jitter, speed flicker, and puck trail discontinuities."""
 
@@ -663,6 +820,58 @@ def draw_trails_and_vectors(
     return out, speeds_mph
 
 
+def _is_bridged_ghost_row(row) -> bool:
+    """True for occlusion-bridge inventions (NaN Lab / max_iou or explicit bridged flag)."""
+    if int(row.get("bridged", 0) or 0) == 1:
+        return True
+    L = row.get("L", np.nan)
+    mi = row.get("max_iou", np.nan)
+    # Both missing ⇒ bridged row from rink_tracker interpolate (not a real det)
+    if ("L" in getattr(row, "index", []) or hasattr(row, "get")) and not np.isfinite(L) and not np.isfinite(mi if mi is not None else np.nan):
+        # Only treat as ghost when max_iou column exists and is also non-finite
+        if "max_iou" in getattr(row, "index", []) or (hasattr(row, "get") and "max_iou" in row.index if hasattr(row, "index") else True):
+            return not np.isfinite(float(mi) if mi is not None and np.isfinite(mi) else np.nan) and not np.isfinite(float(L) if L is not None and np.isfinite(L) else np.nan)
+    return False
+
+
+def _filter_drawable_players(players_df: pd.DataFrame) -> pd.DataFrame:
+    """Drop bridged ghosts; if two boxes overlap heavily, keep the real (finite L) one."""
+    if players_df is None or not len(players_df):
+        return players_df
+    df = players_df.copy()
+    if "bridged" in df.columns:
+        df = df[df["bridged"].fillna(0).astype(int) == 0]
+    elif "L" in df.columns and "max_iou" in df.columns:
+        bridged = df["L"].isna() & df["max_iou"].isna()
+        df = df[~bridged]
+    if not len(df) or not {"x1", "y1", "x2", "y2"}.issubset(df.columns):
+        return df.reset_index(drop=True)
+    # Draw-time NMS: drop NaN-L when IoU≥0.5 vs a real row (safety if bridged slipped through)
+    if "L" not in df.columns:
+        return df.reset_index(drop=True)
+    drop_idx: list = []
+    rows = list(df.iterrows())
+    for i, (ii, a) in enumerate(rows):
+        if np.isfinite(a.get("L", np.nan)):
+            continue
+        ba = np.array([a["x1"], a["y1"], a["x2"], a["y2"]], dtype=np.float64)
+        for jj, b in rows:
+            if jj == ii or not np.isfinite(b.get("L", np.nan)):
+                continue
+            bb = np.array([b["x1"], b["y1"], b["x2"], b["y2"]], dtype=np.float64)
+            xx1, yy1 = max(ba[0], bb[0]), max(ba[1], bb[1])
+            xx2, yy2 = min(ba[2], bb[2]), min(ba[3], bb[3])
+            inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+            aa = max(0.0, ba[2] - ba[0]) * max(0.0, ba[3] - ba[1])
+            ab = max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1])
+            if inter / max(aa + ab - inter, 1e-6) >= 0.50:
+                drop_idx.append(ii)
+                break
+    if drop_idx:
+        df = df.drop(index=drop_idx)
+    return df.reset_index(drop=True)
+
+
 def draw_player_rings(
     frame_bgr: np.ndarray,
     players_df: pd.DataFrame,
@@ -672,6 +881,7 @@ def draw_player_rings(
     out = frame_bgr.copy()
     H_img, W_img = out.shape[:2]
     ang = np.linspace(0, 2 * np.pi, 40)
+    players_df = _filter_drawable_players(players_df)
 
     def _blend_poly(pts: np.ndarray, bgr: tuple[int, int, int]) -> None:
         x0 = max(0, int(pts[:, 0].min()) - 2)
@@ -1186,6 +1396,7 @@ def _draw_pills_and_hud(
         if len(_h) >= 8 and len(_a) >= 8 and abs(float(_h.median()) - float(_a.median())) >= 18.0:
             _lab_home, _lab_away = float(_h.median()), float(_a.median())
 
+    players_df = _filter_drawable_players(players_df)
     placed: list[tuple[int, int, int, int]] = []
     for _, row in players_df.sort_values("track_id").iterrows():
         role = int(row.get("role_cid", 4))

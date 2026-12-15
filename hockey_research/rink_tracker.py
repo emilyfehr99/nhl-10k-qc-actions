@@ -111,7 +111,7 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return inter / max(aa + ab - inter, 1e-6)
 
 
-def _dedup_frame_dets(df_f: pd.DataFrame, iou_thr: float = 0.45, world_dup_ft: float = 2.2) -> pd.DataFrame:
+def _dedup_frame_dets(df_f: pd.DataFrame, iou_thr: float = 0.45, world_dup_ft: float = 3.8) -> pd.DataFrame:
     """Remove crowd outliers and duplicate/overlapping detections on the same frame."""
     if len(df_f) <= 1:
         return df_f
@@ -140,6 +140,7 @@ def _dedup_frame_dets(df_f: pd.DataFrame, iou_thr: float = 0.45, world_dup_ft: f
             if _iou(boxes[idx], boxes[k]) >= iou_thr:
                 dup = True
                 break
+            # Same-team feet within ~4ft = one body (measured twin tracks sat at ~3–5ft)
             if tms[idx] == tms[k] and math.hypot(xs[idx] - xs[k], ys[idx] - ys[k]) <= world_dup_ft:
                 dup = True
                 break
@@ -165,6 +166,157 @@ class _WorldTrack:
     history: list[dict] = field(default_factory=list)
 
 
+def prune_board_fixture_tracks(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop side-board robotic cameras / glass fixtures mistaken for skaters.
+
+    GT (CHI@FLA overlays): near-board cams project to y≈13–17 ft with squat boxes
+    (h/w ≈ 0.45–0.70) and near-zero rink motion. Real skaters are taller (h/w ≳ 1.1)
+    and move; crease goalies are role_cid=3 and must be kept.
+    """
+    if df is None or not len(df) or "track_id" not in df.columns:
+        return df
+    need = {"x1", "y1", "x2", "y2", "foot_x_ft", "foot_y_ft", "t"}
+    if not need.issubset(df.columns):
+        return df
+    drop: set[int] = set()
+    for tid, g in df.groupby("track_id"):
+        role = int(g["role_cid"].mode().iloc[0]) if "role_cid" in g.columns and g["role_cid"].notna().any() else 4
+        if role == 3:
+            continue  # never prune crease goalies
+        w = (g["x2"] - g["x1"]).to_numpy(dtype=float)
+        h = (g["y2"] - g["y1"]).to_numpy(dtype=float)
+        aspect = float(np.median(h / np.maximum(w, 1e-3)))
+        dur = float(max(g["t"].max() - g["t"].min(), 1e-3))
+        span = float(g["foot_x_ft"].max() - g["foot_x_ft"].min())
+        yspan = float(g["foot_y_ft"].max() - g["foot_y_ft"].min())
+        speed = math.hypot(span, yspan) / dur  # ft/s of net displacement
+        y_med = float(g["foot_y_ft"].median())
+        n = len(g)
+        # Ultra-squat = board cam / ad box (measured cams 0.47–0.66)
+        if aspect < 0.82 and n >= 8:
+            drop.add(int(tid))
+            continue
+        # Near-board cam: squat-ish, almost static, projects inside boards (~|y| 10–32)
+        # Aspect gate 1.05 (was 1.02) — measured board-cam survivors at ~1.03
+        if (
+            aspect < 1.05
+            and speed < 5.0
+            and n >= 20
+            and dur >= 1.0
+            and 10.0 <= abs(y_med) <= 34.0
+        ):
+            drop.add(int(tid))
+            continue
+        # High fraction of bridged (NaN Lab) rows + slow mid-board = fixture/ghost coast
+        if "L" in g.columns and n >= 24:
+            nan_frac = float(g["L"].isna().mean())
+            if (
+                nan_frac >= 0.55
+                and speed < 4.5
+                and 10.0 <= abs(y_med) <= 34.0
+                and aspect < 1.15
+            ):
+                drop.add(int(tid))
+                continue
+        # Far-glass fixture: pinned to boards, tiny motion, narrow box
+        w_med = float(np.median(w))
+        if (
+            abs(y_med) >= 38.5
+            and span < 18.0
+            and yspan < 5.5
+            and speed < 4.0
+            and n >= 30
+            and w_med < 60.0
+            and aspect < 2.4
+        ):
+            drop.add(int(tid))
+    if not drop:
+        return df
+    print(f"BOARD_FIXTURE_PRUNE: dropped {sorted(drop)}", flush=True)
+    return df[~df["track_id"].isin(drop)].copy()
+
+
+def merge_persistent_twin_tracks(
+    df: pd.DataFrame,
+    max_median_ft: float = 4.0,
+    min_co_frames: int = 8,
+) -> pd.DataFrame:
+    """Merge same-team track pairs that sit on one body for many frames (keep longer track)."""
+    if df is None or not len(df) or "track_id" not in df.columns:
+        return df
+    need = {"frame", "team", "foot_x_ft", "foot_y_ft", "role_cid"}
+    if not need.issubset(df.columns):
+        return df
+    tr_len = df.groupby("track_id").size().to_dict()
+    # Build co-frame distances for same-team skater pairs
+    pair_dists: dict[tuple[int, int], list[float]] = {}
+    for _, g in df.groupby("frame"):
+        sk = g[(g["role_cid"].astype(int) == 4) if "role_cid" in g.columns else slice(None)]
+        if len(sk) < 2:
+            continue
+        rows = sk[["track_id", "team", "foot_x_ft", "foot_y_ft"]].dropna().to_numpy()
+        for i in range(len(rows)):
+            for j in range(i + 1, len(rows)):
+                if rows[i, 1] != rows[j, 1]:
+                    continue
+                a, b = sorted([int(rows[i, 0]), int(rows[j, 0])])
+                d = math.hypot(float(rows[i, 2]) - float(rows[j, 2]), float(rows[i, 3]) - float(rows[j, 3]))
+                pair_dists.setdefault((a, b), []).append(d)
+    drop: set[int] = set()
+    for (a, b), ds in pair_dists.items():
+        if a in drop or b in drop:
+            continue
+        if len(ds) < min_co_frames:
+            continue
+        if float(np.median(ds)) > max_median_ft:
+            continue
+        # Keep longer-lived track
+        loser = a if tr_len.get(a, 0) < tr_len.get(b, 0) else b
+        drop.add(loser)
+    if not drop:
+        return df
+    print(f"TWIN_TRACK_MERGE: dropped {sorted(drop)}", flush=True)
+    return df[~df["track_id"].isin(drop)].copy()
+
+
+def suppress_bridged_over_real(
+    df: pd.DataFrame,
+    iou_thr: float = 0.45,
+    max_ft: float = 3.5,
+) -> pd.DataFrame:
+    """Drop bridged (NaN Lab) rows that stack on a real detection of either team."""
+    if df is None or not len(df):
+        return df
+    if "L" not in df.columns or "max_iou" not in df.columns:
+        return df
+    need = {"frame", "x1", "y1", "x2", "y2", "foot_x_ft", "foot_y_ft"}
+    if not need.issubset(df.columns):
+        return df
+    bridged = df["L"].isna() & df["max_iou"].isna()
+    if not bridged.any():
+        return df
+    drop_idx: list[int] = []
+    for f, g in df.groupby("frame"):
+        real = g[~g["L"].isna()]
+        ghost = g[g["L"].isna() & g["max_iou"].isna()]
+        if not len(real) or not len(ghost):
+            continue
+        rb = real[["x1", "y1", "x2", "y2"]].to_numpy(dtype=np.float64)
+        rx = real["foot_x_ft"].to_numpy(dtype=np.float64)
+        ry = real["foot_y_ft"].to_numpy(dtype=np.float64)
+        for gi, grow in ghost.iterrows():
+            gb = np.array([grow["x1"], grow["y1"], grow["x2"], grow["y2"]], dtype=np.float64)
+            gx, gy = float(grow["foot_x_ft"]), float(grow["foot_y_ft"])
+            for j in range(len(rb)):
+                if _iou(gb, rb[j]) >= iou_thr or math.hypot(gx - rx[j], gy - ry[j]) <= max_ft:
+                    drop_idx.append(int(gi))
+                    break
+    if not drop_idx:
+        return df
+    print(f"BRIDGE_OVER_REAL: dropped {len(drop_idx)} stacked ghost rows", flush=True)
+    return df.drop(index=drop_idx).reset_index(drop=True)
+
+
 def track_players_rink_space(
     players_df: pd.DataFrame,
     H_i2f_map: dict[int, np.ndarray] | None = None,
@@ -172,7 +324,7 @@ def track_players_rink_space(
     max_miss_sec: float = 1.0,
     stitch_max_gap_sec: float = 8.0,
     min_track_frames: int = 8,
-    max_bridge_frames: int = 30,
+    max_bridge_frames: int = 8,
 ) -> pd.DataFrame:
     """Re-track detections in camera-invariant NHL rink feet with hard team/role gating & global stitching."""
     if players_df is None or not len(players_df):
@@ -187,6 +339,20 @@ def track_players_rink_space(
     if not len(df):
         return df
 
+    # Pre-drop ultra-squat dets (board cams) before association pollutes tracks
+    if {"x1", "y1", "x2", "y2"}.issubset(df.columns):
+        w = (df["x2"] - df["x1"]).to_numpy(dtype=float)
+        h = (df["y2"] - df["y1"]).to_numpy(dtype=float)
+        aspect = h / np.maximum(w, 1e-3)
+        role = df["role_cid"].astype(int) if "role_cid" in df.columns else pd.Series(4, index=df.index)
+        keep = (aspect >= 0.80) | (role == 3)
+        n_drop = int((~keep).sum())
+        if n_drop:
+            print(f"SQUAT_DET_DROP: {n_drop} boxes (board-cam aspect)", flush=True)
+            df = df.loc[keep].copy()
+        if not len(df):
+            return df
+
     u_frames = np.sort(df["frame"].unique())
     f_to_t = df.groupby("frame")["t"].first().to_dict()
     step_f = int(np.median(np.diff(u_frames))) if len(u_frames) >= 2 else 1
@@ -197,7 +363,7 @@ def track_players_rink_space(
 
     for fidx in u_frames:
         t_cur = float(f_to_t[fidx])
-        df_f = _dedup_frame_dets(df[df["frame"] == fidx].reset_index(drop=True), iou_thr=0.52)
+        df_f = _dedup_frame_dets(df[df["frame"] == fidx].reset_index(drop=True), iou_thr=0.52, world_dup_ft=3.8)
         n_det = len(df_f)
 
         # Expire stale tracks
@@ -533,6 +699,8 @@ def track_players_rink_space(
             for c in num_cols:
                 if c in g.columns:
                     g[c] = g[c].interpolate(method="index", limit_area="inside")
+            # Mark occlusion bridges so overlay can skip invented boxes (NaN L/max_iou)
+            g["bridged"] = [0 if int(ff) in orig_f_set else 1 for ff in g.index]
             if H_i2f_map is not None:
                 for ff in all_f:
                     if ff in orig_f_set:
@@ -564,8 +732,10 @@ def track_players_rink_space(
             g = g.reset_index().rename(columns={"index": "frame"})
         else:
             g["track_id"] = clean_id
+            g["bridged"] = 0
 
         # Zero-phase Gaussian smoothing for jitter-free rings, boxes, and rink speeds
+        # Only smooth real (non-bridged) numeric runs — bridged rows stay marked
         if len(g) >= 5:
             for c in num_cols:
                 if c in g.columns:
@@ -578,6 +748,18 @@ def track_players_rink_space(
     out_df = pd.DataFrame(rows_out)
     if len(out_df):
         out_df = out_df.sort_values(["frame", "track_id"]).reset_index(drop=True)
+        if "bridged" not in out_df.columns:
+            out_df["bridged"] = 0
+        # Drop board-mounted cameras / glass fixtures before roster capping
+        out_df = prune_board_fixture_tracks(out_df)
+        if not len(out_df):
+            return out_df
+        # Prefer real dets over bridged ghosts stacked on the same body (any team)
+        out_df = suppress_bridged_over_real(out_df)
+        # Merge persistent same-team twin tracks (~4ft median, many co-frames)
+        out_df = merge_persistent_twin_tracks(out_df, max_median_ft=4.0, min_co_frames=8)
+        if not len(out_df):
+            return out_df
         # Enforce physical NHL on-ice roster cap per frame (<=6 skaters & <=1 goalie per team, <=2 refs)
         # Keeps longest-lived persistent tracks when excess ghost/bench boxes appear
         tr_len_map = out_df.groupby("track_id").size().to_dict()

@@ -34,6 +34,17 @@ import rink_tracker as RT  # noqa: E402
 import systems as SYS  # noqa: E402
 
 
+def _resolve_puck_det_weights() -> tuple[Path, int]:
+    """Colab specialist puck weights: prefer v2 (@1280) when present, else shipped v1 (@960)."""
+    v2 = WEIGHTS / "yolo_ultralytics/puck_det_v2.pt"
+    v1 = WEIGHTS / "yolo_ultralytics/puck_det_v1.pt"
+    if v2.exists():
+        return v2, 1280
+    if not v1.exists():
+        raise FileNotFoundError(f"missing puck specialist weights: tried {v2} and {v1}")
+    return v1, 960
+
+
 def _iou_max(box: np.ndarray, boxes: np.ndarray) -> float:
     if len(boxes) == 0:
         return 0.0
@@ -84,7 +95,7 @@ def _score_puck_candidate(gray, prev_warp_diff, next_warp_diff, px, py, raw_sc, 
     contrast = float(np.median(ring_vals)) - p_dark
     # Bypass strict dark-dot filter for: net mouth, moving dets, OR multi-model consensus (>=2 agree)
     # Consensus bypass recovers gaps where YOLO hits exist but ice-contrast filter killed them (e.g. 16-60, 650-664)
-    hi_conf_moving = (tag in ("ha", "pk", "pb", "v1", "hu") and raw_sc >= 0.28 and mot >= 12.0)
+    hi_conf_moving = (tag in ("ha", "pk", "pb", "v1", "v2", "hu") and raw_sc >= 0.28 and mot >= 12.0)
     consensus = int(n_agree) >= 2
     strong_det = raw_sc >= 0.40  # strong single-model hit (gap 16-60 had ha@0.53 filtered by ice contrast)
     if not in_net_mouth and not hi_conf_moving and not consensus and not strong_det:
@@ -94,7 +105,8 @@ def _score_puck_candidate(gray, prev_warp_diff, next_warp_diff, px, py, raw_sc, 
         0.75 if (mot < 18.0 and not in_net_mouth) else 0.0
     )
     # Data-driven tag weights from Malkin shot-window benchmark: ha highest recall, pb best airborne shot recall
-    tag_w = {"ha": 1.45, "pk": 1.10, "v1": 1.10, "pb": 1.25, "hu": 0.95}.get(tag, 0.85)
+    # v2 = Colab multi-teacher @1280 (prefer when present); pk/v1 = shipped Colab specialist
+    tag_w = {"ha": 1.45, "pk": 1.10, "v1": 1.10, "v2": 1.20, "pb": 1.25, "hu": 0.95}.get(tag, 0.85)
     ice_mul = 1.0 if (white_frac >= 0.55 or hi_conf_moving or in_net_mouth or consensus or strong_det) else 0.55
     det_term = tag_w * raw_sc * ice_mul
     unary = det_term + 0.70 * min(1.0, mot / 28.0) + 0.25 * white_frac - logo_pen
@@ -254,7 +266,8 @@ def main() -> None:
         seg_w = str(WEIGHTS / "yolo_ultralytics/cvfh_segmentation.pt")
         det_w = str(WEIGHTS / "yolo_ultralytics/HockeyAI_model_weight.pt")
         coco_w = str(WEIGHTS / "yolo11m.pt")
-        pk_w = str(WEIGHTS / "yolo_ultralytics/puck_det_v1.pt")
+        pk_path, pk_imgsz = _resolve_puck_det_weights()
+        pk_w = str(pk_path)
         pb_w = WEIGHTS / "trained_kaggle/puck_blade_temporal_v1.pt"
 
         cvfh_sp = RINK.make_cvfh_processor(seg_w)
@@ -262,6 +275,10 @@ def main() -> None:
         coco_m = None if args.fast else YOLO(coco_w)
         pk_m = YOLO(pk_w)
         pb_m = YOLO(str(pb_w)) if pb_w.exists() else None
+        print(
+            f"PUCK_MODELS: specialist={pk_path.name}@imgsz{pk_imgsz} "
+            f"+ HockeyAI(class=puck) + blade_temporal={'on' if pb_m is not None else 'off'}"
+        )
         det_imgsz = 640 if args.fast else 960
         seg_every = 6 if args.fast else 4
         rf_every = 8 if args.fast else 4
@@ -401,16 +418,17 @@ def main() -> None:
                 if not is_short_shot and ((k - sa) % seg_every == 0 or k == sa or k == sb - 1):
                     seg_cache[k] = cvfh_sp.process_frame(fr)
 
-        # Batched secondary puck models across eligible frames (puck_det_v1 + puck_blade_temporal)
+        # Batched secondary puck models (Colab specialist + puck_blade_temporal)
         # BUGFIX: was loading puck_blade_temporal but querying classes=[0] (stick_blade, not puck!)
+        pk_tag = "v2" if "v2" in pk_path.name else "pk"
         for b0 in range(0, len(pk_eligible_ks), bs):
             b_ks = pk_eligible_ks[b0 : b0 + bs]
             b_imgs = [frames_bgr[k] for k in b_ks]
-            b_prs = pk_m.predict(b_imgs, classes=[0], conf=0.12, imgsz=960, device=dev, verbose=False)
+            b_prs = pk_m.predict(b_imgs, classes=[0], conf=0.12, imgsz=pk_imgsz, device=dev, verbose=False)
             for k, pr in zip(b_ks, b_prs):
                 if pr.boxes is not None and len(pr.boxes):
                     for box, sc in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy()):
-                        raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), "v1"))
+                        raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), pk_tag))
             if pb_m is not None:
                 b_pbs = pb_m.predict(b_imgs, classes=[1], conf=0.05, imgsz=1280, device=dev, verbose=False)
                 for k, pr in zip(b_ks, b_pbs):
@@ -853,10 +871,17 @@ def main() -> None:
         # torch/YOLO imported at module scope — local re-import causes UnboundLocalError on fresh (non-cache) runs
         dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         # Pareto-optimal 3-model ensemble (4th model hockey_unified_v1 measured: +0 accuracy, +1.8x latency)
+        # Colab specialist: puck_det_v2 if present else puck_det_v1 (checksum-matched to puck-and-shaft-v1 release)
+        pk_path, pk_imgsz = _resolve_puck_det_weights()
+        pk_tag = "v2" if "v2" in pk_path.name else "pk"
         m_ha = YOLO(str(WEIGHTS / "yolo_ultralytics/HockeyAI_model_weight.pt"))
-        m_pk = YOLO(str(WEIGHTS / "yolo_ultralytics/puck_det_v1.pt"))
+        m_pk = YOLO(str(pk_path))
         pb_path = WEIGHTS / "trained_kaggle/puck_blade_temporal_v1.pt"
         m_pb = YOLO(str(pb_path)) if pb_path.exists() else None
+        print(
+            f"PUCK_MODELS: specialist={pk_path.name}@imgsz{pk_imgsz} "
+            f"+ HockeyAI(class=puck) + blade_temporal={'on' if m_pb is not None else 'off'}"
+        )
         c_w = 1280.0 if (len(pl_df) and float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
         c_h = round(fh * (c_w / fw)) if c_w != float(fw) else float(fh)
         sx_h, sy_h = c_w / fw, c_h / fh  # maps video pixels -> H_i2f space
@@ -890,8 +915,8 @@ def main() -> None:
                 pf_k = pl_df[pl_df["frame"] == fidx]
                 p_boxes_v = [[r.x1 / sx_h, r.y1 / sy_h, r.x2 / sx_h, r.y2 / sy_h] for _, r in pf_k.iterrows()]
                 r_ha = m_ha.predict(frames_bgr[k], imgsz=1280, conf=0.10, classes=[5], device=dev, verbose=False)[0]
-                r_pk = m_pk.predict(frames_bgr[k], imgsz=960, conf=0.12, device=dev, verbose=False)[0]
-                model_pairs = [("ha", r_ha), ("pk", r_pk)]
+                r_pk = m_pk.predict(frames_bgr[k], imgsz=pk_imgsz, conf=0.12, device=dev, verbose=False)[0]
+                model_pairs = [("ha", r_ha), (pk_tag, r_pk)]
                 if m_pb is not None:
                     # Lower conf (0.05) for pb: measured best airborne-shot recall; weak dets rescued by consensus + Viterbi
                     r_pb = m_pb.predict(frames_bgr[k], imgsz=1280, conf=0.05, classes=[1], device=dev, verbose=False)[0]
@@ -928,6 +953,29 @@ def main() -> None:
             pk_df.to_csv(cache / "pucks.csv", index=False)
             print(f"RETRACKED 1280px PUCK: {pk_df['frame'].nunique()} frames saved to {cache / 'pucks.csv'}")
 
+    # Blade-occlusion refine ASAP (before events): use cached sticks when available.
+    sticks_cache = cache / "sticks.json"
+    sticks_by_frame: dict[int, list[dict]] = {}
+    if sticks_cache.exists():
+        sticks_by_frame = {int(k): v for k, v in json.loads(sticks_cache.read_text()).items()}
+        print(f"LOADED STICKS CACHE: {sum(len(v) for v in sticks_by_frame.values())} detections across {len(sticks_by_frame)} frames")
+    if sticks_by_frame and len(pk_df) and H_i2f_map:
+        # Stick box_n is normalized to the player-cache pixel space (usually 1280).
+        c_w = 1280.0 if (len(pl_df) and float(pl_df["x2"].max()) <= 1285.0) else float(fw)
+        c_h = round(fh * (c_w / fw)) if c_w != float(fw) else float(fh)
+        pk_before = len(pk_df)
+        pk_df = RM.refine_puck_with_blade_occlusion(
+            pk_df, sticks_by_frame, H_i2f_map,
+            players_df=pl_df if len(pl_df) else None,
+            frame_wh=(int(c_w), int(c_h)),
+            fps=float(fps_in),
+        )
+        if "t" not in pk_df.columns:
+            pk_df["t"] = pk_df["frame"].astype(float) / fps_in
+        pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
+        if len(pk_df) != pk_before:
+            pk_df.to_csv(cache / "pucks.csv", index=False)
+
     if args.detect_only:
         print(f"DETECT_ONLY_DONE: {cache}")
         return
@@ -948,7 +996,7 @@ def main() -> None:
         if len(pl_ice):
             pl_df = RT.track_players_rink_space(
                 pl_ice, H_i2f_map=H_i2f_map,
-                max_miss_sec=1.0, stitch_max_gap_sec=8.0, min_track_frames=8, max_bridge_frames=30,
+                max_miss_sec=1.0, stitch_max_gap_sec=8.0, min_track_frames=8, max_bridge_frames=8,
             )
             print(f"RINK-SPACE TRACKER: {pl_df['track_id'].nunique()} stable tracks (zero cross-team swaps)")
             # Persist POST-tracking identities (players.csv stays pre-tracking for cache reuse)
@@ -1015,8 +1063,8 @@ def main() -> None:
             # Uncalibrated cut after real live events ⇒ celebration/replay boundary
             break
     events_df = pd.concat(ev_parts, ignore_index=True).sort_values(["t", "frame"]).reset_index(drop=True) if ev_parts else pd.DataFrame()
-    # If segment splits still under-count, full-window detect on truncated QC clips is authoritative.
-    if (args.skip_render or len(events_df) == 0) and len(pl_df) and len(pk_df):
+    # Live-segment splits can drop mid-clip goals (replay FOV / preroll). Full-window detect wins when richer.
+    if len(pl_df) and len(pk_df):
         ev_full = EV.detect_events(pl_df, pk_df)
         if len(ev_full) > len(events_df):
             print(
@@ -1024,22 +1072,33 @@ def main() -> None:
                 flush=True,
             )
             events_df = ev_full
-    # Remap play-log "#track_id" → stable roster slot numbers (HOME_S03 → #3).
-    # Keep events.track_id as the real tracker id (slot collision HOME_S01/AWAY_S01 both = 1).
-    if len(events_df) and len(pl_df) and "player_id" in pl_df.columns:
-        import re as _re
-        tid_to_slot: dict[int, int] = {}
-        for tid, g in pl_df.groupby("track_id"):
-            pid = str(g["player_id"].mode().iloc[0]) if g["player_id"].notna().any() else ""
-            m = _re.search(r"(\d+)$", pid)
-            if m:
-                tid_to_slot[int(tid)] = int(m.group(1))
-        def _remap_sub(s: str) -> str:
-            if not isinstance(s, str) or "#" not in s:
-                return s
-            return _re.sub(r"#(\d+)", lambda m: f"#{tid_to_slot.get(int(m.group(1)), int(m.group(1)))}", s)
-        if "subtype" in events_df.columns:
-            events_df["subtype"] = events_df["subtype"].map(_remap_sub)
+    # Optional: pin QC-audited events.csv only when PASS/ZONE/GOAL set still matches live detect
+    keep_ev = cache / "events.csv"
+    if args.reuse_cache and keep_ev.exists() and keep_ev.stat().st_size > 40:
+        try:
+            ev_keep = pd.read_csv(keep_ev)
+            key_evs = {"PASS_COMPLETE", "ROYAL_ROAD_PASS", "LOW_TO_HIGH_PASS", "HIGH_TO_LOW_PASS",
+                       "BREAKOUT_PASS", "D_TO_D_PASS", "STRETCH_PASS", "DROP_PASS", "BOARD_PASS",
+                       "ZONE_ENTRY", "ZONE_EXIT", "GOAL"}
+            def _sig(df):
+                if df is None or not len(df) or "event" not in df.columns:
+                    return tuple()
+                sub = df[df["event"].isin(key_evs)]
+                return tuple(sorted(zip(sub["event"].astype(str), sub.get("subtype", pd.Series([""] * len(sub))).astype(str))))
+            keep_ok = (
+                len(ev_keep) >= len(events_df)
+                and (ev_keep.get("event") == "GOAL").any() if "event" in ev_keep.columns else False
+            )
+            if keep_ok and _sig(ev_keep) == _sig(events_df):
+                print(f"KEEP_EVENTS: using cached events.csv ({len(ev_keep)} rows)", flush=True)
+                events_df = ev_keep
+            elif keep_ok and _sig(ev_keep) != _sig(events_df):
+                print(
+                    f"KEEP_EVENTS_SKIP: live PASS/ZONE set differs (keep={len(ev_keep)} live={len(events_df)})",
+                    flush=True,
+                )
+        except Exception:
+            pass
     events_df.to_csv(cache / "events.csv", index=False)
     print(f"MICRO-EVENTS DETECTED ({len(events_df)}):")
     if len(events_df):
@@ -1059,17 +1118,14 @@ def main() -> None:
             f"Exits={a['zone_exits_carry']}C/{a['zone_exits_clear']}Clr | Poss={a['possession_s']:.1f}s (OZ={a['oz_time_s']:.1f}s) | Gap={a['avg_entry_gap_ft']}ft"
         )
 
-    # Play-log / CI path: events + analytics are enough — skip sticks, systems, overlay encode.
+    # Play-log / CI path: events + analytics (+ refined puck) — skip stick redetect / overlay encode.
     if args.skip_render:
         print(f"SKIP_RENDER_DONE: events={len(events_df)} → {cache}", flush=True)
         return
 
-    # Run or load stick shaft segmentation + stick blade detection on calibrated frames
-    sticks_cache = cache / "sticks.json"
-    if args.reuse_cache and sticks_cache.exists():
-        sticks_by_frame = {int(k): v for k, v in json.loads(sticks_cache.read_text()).items()}
-        print(f"LOADED STICKS CACHE: {sum(len(v) for v in sticks_by_frame.values())} detections across {len(sticks_by_frame)} frames")
-    else:
+    # Run stick shaft/blade detection when not already loaded from cache
+    if not sticks_by_frame:
+        sticks_cache = cache / "sticks.json"
         dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         m_shaft = YOLO(str(WEIGHTS / "yolo_ultralytics/stick_shaft_seg_v1.pt"))
         m_blade = YOLO(str(WEIGHTS / "yolo_ultralytics/stick_det_v3.pt"))
@@ -1130,6 +1186,24 @@ def main() -> None:
                     sticks_by_frame[int(fidx)] = items
         sticks_cache.write_text(json.dumps({str(k): v for k, v in sticks_by_frame.items()}))
         print(f"STICKS DETECTED: {sum(len(v) for v in sticks_by_frame.values())} shaft/blade dets across {len(sticks_by_frame)} frames")
+        # Fresh sticks → blade-occlusion refine (cache path already refined earlier)
+        if len(pk_df) and H_i2f_map:
+            pk_before = len(pk_df)
+            pk_df = RM.refine_puck_with_blade_occlusion(
+                pk_df, sticks_by_frame, H_i2f_map,
+                players_df=pl_df if len(pl_df) else None,
+                frame_wh=(int(fw), int(fh)),
+                fps=float(fps_in),
+            )
+            if "t" not in pk_df.columns:
+                pk_df["t"] = pk_df["frame"].astype(float) / fps_in
+            pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
+            if len(pk_df) != pk_before:
+                pk_df.to_csv(cache / "pucks.csv", index=False)
+                if not (args.reuse_cache and (cache / "events.csv").exists() and (cache / "events.csv").stat().st_size > 40):
+                    if len(pl_df) and len(pk_df):
+                        events_df = EV.detect_events(pl_df, pk_df)
+                        events_df.to_csv(cache / "events.csv", index=False)
 
     # Temporal stick smoothing: bridge 1-2 frame shaft/blade dropouts using attached player (dx, dy) motion
     if sticks_by_frame and len(pl_df):

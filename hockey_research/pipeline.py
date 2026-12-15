@@ -39,7 +39,9 @@ def load_models(device: str):
     M["det3"] = YOLO(str(ROOT / "yolo_ultralytics/stick_det_v3.pt"))
     M["cvfh_sp"] = rink.make_cvfh_processor(ROOT / "yolo_ultralytics/cvfh_segmentation.pt")
     M["crowd"] = YOLO(str(ROOT / "yolo_ultralytics/yolo11m-pose.pt"))
-    M["puck"] = YOLO(str(ROOT / "yolo_ultralytics/puck_det_v1.pt"))
+    pk_v2 = ROOT / "yolo_ultralytics/puck_det_v2.pt"
+    pk_v1 = ROOT / "yolo_ultralytics/puck_det_v1.pt"
+    M["puck"] = YOLO(str(pk_v2 if pk_v2.exists() else pk_v1))
     M["team"] = RFDETRNano(pretrain_weights=str(ROOT / "rfdetr/numbers-and-team-v4.pt"), resolution=640)
     shaft_p = ROOT / "yolo_ultralytics/stick_shaft_seg_v1.pt"
     M["shaft_seg"] = YOLO(str(shaft_p)) if shaft_p.exists() else None
