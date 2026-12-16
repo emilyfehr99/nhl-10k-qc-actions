@@ -33,19 +33,61 @@ def _zone(x: float) -> str:
     return "NZ"
 
 
+def _infer_attack_nets_from_skater_depth(players: pd.DataFrame) -> dict[str, float]:
+    """Fallback attack map: last-man vote per end = defending team at that end."""
+    sk = players[players["role_cid"] == 4].dropna(subset=["foot_x_ft"])
+    sk = sk[sk["team"].isin(["HOME", "AWAY"])]
+    if len(sk) < 40:
+        return {}
+    try:
+        import rink_tracker as RT
+    except Exception:
+        return {}
+    defend: dict[float, str] = {}
+    for end_x in (-89.0, 89.0):
+        tm = RT._crease_owner_team_from_skaters(sk, end_x)
+        if tm in ("HOME", "AWAY"):
+            defend[end_x] = tm
+    if len(defend) < 1:
+        return {}
+    # Prefer the end with clearer depth separation if only one end votes
+    attack_gx: dict[str, float] = {}
+    for end_x, def_tm in defend.items():
+        att_tm = "AWAY" if def_tm == "HOME" else "HOME"
+        attack_gx[def_tm] = -float(end_x)
+        attack_gx[att_tm] = float(end_x)
+    return attack_gx
+
+
 def _infer_attack_nets(players: pd.DataFrame) -> dict[str, float]:
-    """Infer each team's attacking goal-line x (+89.0 or -89.0) from tracked goalie positions."""
+    """Infer each team's attacking goal-line x (+89.0 or -89.0) from crease goalies (+ skater-depth fallback)."""
+    try:
+        import rink_tracker as RT
+        players = RT.correct_crease_goalie_teams(players)
+    except Exception:
+        pass
     attack_gx: dict[str, float] = {}
     gl = players[players["role_cid"] == 3].dropna(subset=["foot_x_ft"])
+    gl = gl[(gl["foot_x_ft"].abs() >= 55.0) & gl["team"].isin(["HOME", "AWAY"])]
+    n_goalie_teams = int(gl["team"].nunique()) if len(gl) else 0
     if len(gl):
         for tm, grp in gl.groupby("team"):
-            if tm not in ("HOME", "AWAY") or len(grp) < 3:
+            if len(grp) < 3:
                 continue
             gx_def = float(grp["foot_x_ft"].median())
-            if abs(gx_def) >= 55.0:
-                opp = "AWAY" if tm == "HOME" else "HOME"
-                attack_gx[opp] = 89.0 if gx_def > 0 else -89.0
-                attack_gx[tm] = -89.0 if gx_def > 0 else 89.0
+            opp = "AWAY" if tm == "HOME" else "HOME"
+            attack_gx[opp] = 89.0 if gx_def > 0 else -89.0
+            attack_gx[tm] = -89.0 if gx_def > 0 else 89.0
+    depth_agx = _infer_attack_nets_from_skater_depth(players)
+    if len(attack_gx) < 2 or n_goalie_teams < 2:
+        return depth_agx or attack_gx
+    # Corrected goalies still disagree with clear skater-depth ownership → trust depth
+    if (
+        depth_agx.get("HOME") is not None
+        and depth_agx.get("AWAY") is not None
+        and depth_agx.get("HOME") != attack_gx.get("HOME")
+    ):
+        return depth_agx
     return attack_gx
 
 
@@ -250,7 +292,8 @@ def _classify_pass(px0: float, py0: float, x1: float, y1: float, travel: float, 
         return "BREAKOUT_PASS"
     if in_dz and attack_gx is not None and (d0 - d1) >= 8.0 and abs(x1) < abs(px0) - 8.0:
         return "BREAKOUT_PASS"
-    if abs(py0) >= 34.0 and abs(y1) >= 34.0 and 10.0 <= travel <= 48.0:
+    # Board corridor (not only glued to kickplate |y|≥34 — glass-side cycle ~|y|22–32)
+    if abs(py0) >= 22.0 and abs(y1) >= 20.0 and 10.0 <= travel <= 48.0 and abs(y1 - py0) <= 14.0:
         return "BOARD_PASS"
     if travel >= 35.0 and _zone(px0) != _zone(x1):
         return "STRETCH_PASS"
@@ -269,6 +312,11 @@ def infer_segment_attack_nets(
     """
     if not segments:
         return []
+    try:
+        import rink_tracker as RT
+        players_df = RT.correct_crease_goalie_teams(players_df)
+    except Exception:
+        pass
     n = len(segments)
     # Score each segment for State 0 (HOME attacks +89, AWAY attacks -89) vs State 1 (HOME attacks -89, AWAY attacks +89)
     obs = np.zeros((n, 2), dtype=np.float64)
@@ -276,7 +324,15 @@ def infer_segment_attack_nets(
         sub = players_df[(players_df["frame"].isin(sf)) & (players_df["role_cid"] == 3)].dropna(subset=["foot_x_ft", "foot_y_ft"])
         # Strictly crease goalies only (|x| >= 74, |y| <= 14)
         sub = sub[(sub["foot_x_ft"].abs() >= 74.0) & (sub["foot_y_ft"].abs() <= 14.0)]
-        if not len(sub):
+        # Skater-depth prior when goalie Lab/team still thin in this segment
+        if len(sub) < 3:
+            depth_agx = _infer_attack_nets_from_skater_depth(
+                players_df[players_df["frame"].isin(sf)]
+            )
+            if depth_agx.get("HOME") == 89.0:
+                obs[i, 0] += 2.0
+            elif depth_agx.get("HOME") == -89.0:
+                obs[i, 1] += 2.0
             continue
         for _, r in sub.iterrows():
             tm, gx = str(r["team"]), float(r["foot_x_ft"])
@@ -585,6 +641,11 @@ def detect_events(
             "meta": meta,
         })
 
+    try:
+        import rink_tracker as RT
+        players = RT.correct_crease_goalie_teams(players)
+    except Exception:
+        pass
     if attack_gx_override:
         attack_gx = dict(attack_gx_override)
     else:
@@ -1376,13 +1437,88 @@ def detect_events(
         else:
             active_pass_flight = None
 
+        # --- BOARD-RELEASE PASS (camera loses puck on glass/kickplate; CHI@FLA @~8s) ---
+        # Passer had the puck on the boards; puck slides ≥12ft along boards while feet lose it.
+        _br_cd = 0.95 if (last_pass is not None and last_pass.get("ev") == "BOARD_PASS") else 0.50
+        if abs(y1) >= 18.0 and (last_pass is None or (t1 - last_pass["t"]) >= _br_cd):
+            for tm_br, prev_br in list(last_touch_by_team.items()):
+                if abs(float(prev_br["y"])) < 20.0:
+                    continue
+                if int(prev_br["tid"]) == tid and dist <= 5.5:
+                    continue  # still on passer stick
+                dt_br = t1 - float(prev_br["t"])
+                tr_br = math.hypot(x1 - float(prev_br["x"]), y1 - float(prev_br["y"]))
+                spd_br = tr_br / max(dt_br, 1e-4)
+                # Passer distance now (must have released)
+                d_passer = float("inf")
+                pr = pl_f[pl_f["track_id"] == int(prev_br["tid"])].dropna(subset=["foot_x_ft", "foot_y_ft"])
+                if len(pr):
+                    d_passer = math.hypot(
+                        float(pr.iloc[0]["foot_x_ft"]) - x1, float(pr.iloc[0]["foot_y_ft"]) - y1
+                    )
+                if not (
+                    12.0 <= tr_br <= 48.0
+                    and 0.25 <= dt_br <= 1.40
+                    and 12.0 <= spd_br <= 55.0
+                    and d_passer >= 7.0
+                    and abs(y1) >= 18.0
+                    and int(seg_id[i]) - int(prev_br["seg"]) <= 3
+                ):
+                    continue
+                # Prefer teammate ahead along boards; else open-board receive
+                rec_tid, rec_d = -1, 99.0
+                tm_sk = pl_f[(pl_f["team"] == tm_br) & (pl_f["role_cid"] == 4)].dropna(
+                    subset=["foot_x_ft", "foot_y_ft"]
+                )
+                tm_sk = tm_sk[tm_sk["track_id"] != int(prev_br["tid"])]
+                if len(tm_sk):
+                    dd = np.hypot(
+                        tm_sk["foot_x_ft"].to_numpy(dtype=np.float64) - x1,
+                        tm_sk["foot_y_ft"].to_numpy(dtype=np.float64) - y1,
+                    )
+                    j = int(np.argmin(dd))
+                    if float(dd[j]) <= 18.0:
+                        rec_tid, rec_d = int(tm_sk.iloc[j]["track_id"]), float(dd[j])
+                a_lab = _pass_endpoint_label(players, int(prev_br["tid"]))
+                b_lab = _pass_endpoint_label(players, int(rec_tid)) if rec_tid >= 0 else "BOARD"
+                if a_lab == b_lab:
+                    b_lab = f"{b_lab}b"
+                emit(
+                    f1, t1, "BOARD_PASS", f"{a_lab}->{b_lab}", tm_br,
+                    rec_tid if rec_tid >= 0 else int(prev_br["tid"]),
+                    x1, y1, f"len={tr_br:.0f}ft,board_release",
+                    x_start=float(prev_br["x"]), y_start=float(prev_br["y"]), x_end=x1, y_end=y1,
+                )
+                last_pass = {
+                    "t": t1, "to_tid": rec_tid if rec_tid >= 0 else int(prev_br["tid"]),
+                    "team": tm_br, "ev": "BOARD_PASS",
+                    "x0": float(prev_br["x"]), "y0": float(prev_br["y"]), "x1": x1, "y1": y1,
+                }
+                # Advance touch to board-release puck so the next receive isn't a 50ft ghost pass
+                if rec_tid >= 0 and rec_d <= 10.0:
+                    last_touch_by_team[tm_br] = {
+                        "tid": rec_tid, "team": tm_br, "t": t1, "x": x1, "y": y1,
+                        "seg": int(seg_id[i]), "d": rec_d,
+                    }
+                else:
+                    last_touch_by_team[tm_br] = {
+                        "tid": int(prev_br["tid"]), "team": tm_br, "t": t1, "x": x1, "y": y1,
+                        "seg": int(seg_id[i]), "d": float(d_passer),
+                    }
+                break
+
         # --- TOUCH-TO-TOUCH PASSES & POSSESSION / STRICT UNCONTESTED TURNOVERS ---
         opp_dist = next((d_o for _, tm_o, d_o in near4 if tm_o and tm_o != team), float("inf"))
         margin = opp_dist - dist
         # Soften under board pressure: uniquely nearest by ≥0.5ft at dist≤4 still seeds touch chain
+        # Board corridor: allow stick-reach touches (feet to 7ft when uniquely nearest)
+        board_corridor = abs(y1) >= 22.0
         touch_ok = (
-            dist <= 5.5 and tid >= 0 and bool(team)
-            and (margin >= 1.5 or dist <= 2.8 or (dist <= 4.0 and margin >= 0.5))
+            tid >= 0 and bool(team)
+            and (
+                (dist <= 5.5 and (margin >= 1.5 or dist <= 2.8 or (dist <= 4.0 and margin >= 0.5)))
+                or (board_corridor and dist <= 7.0 and margin >= 1.0)
+            )
         )
         # Contested must be computed every frame (elif branch under opp-confirm uses it too)
         contested = opp_dist <= dist + 1.5
@@ -1399,10 +1535,25 @@ def detect_events(
                 or (margin >= 3.0 and dist <= 4.5)
                 or (margin >= 0.5 and dist <= 4.0 and prev_same is not None)
             )
-            if not opp_has_ball and not contested and own_puck and prev_same is not None and prev_same["tid"] != tid:
+            if prev_same is not None and prev_same["tid"] != tid:
                 dt_p = t1 - prev_same["t"]
                 tr_p = math.hypot(x1 - prev_same["x"], y1 - prev_same["y"])
                 spd_p = tr_p / max(dt_p, 1e-4)
+            else:
+                dt_p, tr_p, spd_p = 0.0, 0.0, 0.0
+            # Firm tape-to-tape can arrive contested (CHI@FLA boards→slot feed)
+            firm_tape = (
+                prev_same is not None
+                and prev_same["tid"] != tid
+                and tr_p >= 18.0
+                and spd_p >= 18.0
+                and dist <= 4.5
+                and margin >= -1.0
+                and 0.15 <= dt_p <= 2.20
+            )
+            recv_ok = (not contested) or firm_tape
+            own_for_pass = own_puck or firm_tape
+            if not opp_has_ball and recv_ok and own_for_pass and prev_same is not None and prev_same["tid"] != tid:
                 seg_gap = int(seg_id[i]) - int(prev_same["seg"])
                 is_board_rim = (abs(prev_same["y"]) >= 38.0 and abs(y1) >= 38.0 and tr_p > 48.0)
                 is_post_shot = (last_shot is not None and (t1 - last_shot["t"]) <= 0.30)
@@ -1412,17 +1563,22 @@ def detect_events(
                     agx_tm is not None
                     and (prev_same["x"] - x1) * agx_tm >= 1.5
                 )
+                # Drop: clearly behind vs attack, soft, short, uncontested — not board scrums / ghosts
                 is_drop_pass = (
-                    seg_gap <= 2
-                    and 4.0 <= tr_p < 11.0
-                    and 0.20 <= dt_p <= 1.20
-                    and spd_p < 14.0
-                    and opp_dist >= 7.0
-                    and dist <= 5.0
+                    (not contested)
+                    and seg_gap <= 1
+                    and 5.0 <= tr_p < 10.0
+                    and 0.25 <= dt_p <= 0.95
+                    and spd_p < 12.0
+                    and opp_dist >= 9.0
+                    and dist <= 4.0
+                    and margin >= 2.0
                     and passer_ahead
-                    and (agx_tm is None or (x1 - prev_same["x"]) * agx_tm <= 1.0)
+                    and agx_tm is not None
+                    and (prev_same["x"] - x1) * agx_tm >= 3.0
+                    and (x1 - prev_same["x"]) * agx_tm <= 0.0
                     and not is_post_shot
-                    and (last_pass is None or (t1 - last_pass["t"]) >= 0.55)
+                    and (last_pass is None or (t1 - last_pass["t"]) >= 0.70)
                 )
                 if post_goal_dead or (last_goal_t >= 0 and (t1 - last_goal_t) <= 0.05):
                     pass  # no passes on the goal frame / celebration
@@ -1443,6 +1599,14 @@ def detect_events(
                     and (last_pass is None or (t1 - last_pass["t"]) >= 0.35)
                 ):
                     pass_ev = _classify_pass(prev_same["x"], prev_same["y"], x1, y1, tr_p, attack_gx.get(team))
+                    # Never label OZ laterals / slot feeds as D_TO_D (attack-net flip residual)
+                    if pass_ev == "D_TO_D_PASS" and agx_tm is not None:
+                        in_att_oz = (
+                            (agx_tm > 0 and prev_same["x"] > 25.0 and x1 > 25.0)
+                            or (agx_tm < 0 and prev_same["x"] < -25.0 and x1 < -25.0)
+                        )
+                        if in_att_oz:
+                            pass_ev = "PASS_COMPLETE"
                     a_lab = _pass_endpoint_label(players, int(prev_same["tid"]))
                     b_lab = _pass_endpoint_label(players, int(tid))
                     if a_lab == b_lab:
@@ -1458,8 +1622,9 @@ def detect_events(
                         "tid": tid, "team": team, "t": t1, "x": x1, "y": y1,
                         "seg": int(seg_id[i]), "d": float(dist),
                     }
-                # Clear stale opposite-team touch chain when this team is uniquely nearest
-                if margin >= 3.0:
+                # Only clear opp chain on stick-close unique possession — mid-flight
+                # "nearest" flybys (CHI@FLA puck coast past HOME #12) must not wipe passer.
+                if margin >= 3.0 and dist <= 2.8:
                     for otm in [k for k in last_touch_by_team if k != team]:
                         del last_touch_by_team[otm]
         elif touch_ok and dist <= 4.5 and not contested and team:

@@ -1,0 +1,86 @@
+name: NHL goal overlays
+on:
+  workflow_dispatch:
+    inputs:
+      game_id:
+        description: NHL game id (play-by-play). Default is TBL at PIT, 2026-12-15.
+        required: true
+        default: "2026020540"
+        type: string
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      clips: ${{ steps.clips.outputs.ids }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - id: clips
+        run: |
+          set -euo pipefail
+          ids=$(python -m hockey_research.overlay_goals "${{ inputs.game_id }}" --list)
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+          echo "goals $ids"
+
+  overlay:
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        clip_id: ${{ fromJson(needs.list.outputs.clips) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Install deps (CPU torch)
+        run: |
+          pip install -U pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
+
+      - name: Fetch weights from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download weights-v2 -R emilyfehr99/nhl-10k-qc-actions -p '*.zip' -D /tmp/wrel
+          z=$(ls /tmp/wrel/*.zip | head -1)
+          unzip -qo "$z" -d /tmp/nhl_unz
+          if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then
+            cp -a /tmp/nhl_unz/nhl_weights_bundle/. .
+          else
+            cp -a /tmp/nhl_unz/. .
+          fi
+          git checkout -- hockey_research || true
+          test -f yolo_ultralytics/HockeyAI_model_weight.pt
+          test -f yolo_ultralytics/cvfh_segmentation.pt
+          test -f yolo_ultralytics/puck_det_v1.pt
+
+      - name: Overlay one goal
+        env:
+          HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -u -m hockey_research.overlay_goals "${{ inputs.game_id }}" --clip "${{ matrix.clip_id }}"
+
+      - name: Upload overlay
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: goal-overlay-${{ matrix.clip_id }}
+          path: nhl_10k_qc_overlays/*.mp4
+          if-no-files-found: warn
+          retention-days: 14

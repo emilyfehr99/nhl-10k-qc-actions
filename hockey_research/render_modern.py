@@ -1,7 +1,7 @@
 """Modern broadcast-grade hockey CV overlay renderer.
 
 Renders:
-- Perspective-projected NHL rink homography overlay on the ice plane (gold/amber)
+- Perspective-projected NHL rink homography overlay on the ice plane (cool ice-white / soft blue)
 - Perspective ground-plane ellipses under each skater's skates (projected 3D ice circles)
 - Anti-aliased frosted pill badges (San Francisco / Helvetica via Pillow) with collision avoidance
 - Sleek frosted-glass 2D tactical minimap (bottom-right) with NHL markings & player/puck dots
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 from pathlib import Path
 
 import cv2
@@ -41,9 +42,24 @@ NHL_TEAM_COLORS: dict[str, tuple[int, int, int]] = {
     "STL": (0, 47, 135), "TBL": (0, 40, 104), "TOR": (0, 32, 91), "UTA": (105, 179, 231),
     "VAN": (0, 32, 91), "VGK": (185, 151, 91), "WPG": (4, 30, 66), "WSH": (200, 16, 46),
 }
+
+
+def matchup_colors(home: str, away: str) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """NHL primaries. When they collide (CHI/FLA, DET/CAR, …) the away side
+    takes near-black so rings, pills, and the minimap stay separable."""
+    hc = NHL_TEAM_COLORS.get(str(home).upper(), (239, 68, 68))
+    ac = NHL_TEAM_COLORS.get(str(away).upper(), (59, 130, 246))
+    if sum(abs(a - b) for a, b in zip(hc, ac)) < 90:
+        ac = (17, 24, 39)
+    return hc, ac
 NHL_ESPN_SLUG: dict[str, str] = {"SJS": "sj", "LAK": "la", "NJD": "nj", "TBL": "tb", "UTA": "utah"}
-GOLD_LINE = (250, 204, 21)      # warm broadcast gold (#FACC15)
-PUCK_GLOW = (251, 191, 36)      # amber (#FBBF24)
+# Rink projection — cool, thin, low-contrast (not broadcast-gold “AR toy”)
+ICE_LINE = (226, 232, 240)      # cool slate-white (#E2E8F0)
+BLUE_LINE_COL = (147, 197, 253) # soft sky (#93C5FD)
+CREASE_LINE = (186, 230, 253)   # pale ice-blue (#BAE6FD)
+PUCK_GLOW = (248, 250, 252)     # near-white puck accent
+# Legacy alias (play-log goal bar still soft-gold, not rink)
+GOLD_LINE = (250, 204, 21)
 
 
 def load_team_logo(abbrev: str, cache_dir: str = "/tmp") -> Image.Image | None:
@@ -550,61 +566,96 @@ def refine_puck_with_blade_occlusion(
         fa, fb = int(a["frame"]), int(b["frame"])
         ta, tb = float(a["t"]), float(b["t"])
         dt = tb - ta
-        if not (0.06 <= dt <= 0.90):
+        if not (0.06 <= dt <= 1.20):
             continue
         xa, ya = float(a["x_ft"]), float(a["y_ft"])
         xb, yb = float(b["x_ft"]), float(b["y_ft"])
         dist = math.hypot(xb - xa, yb - ya)
         spd_mph = (dist / max(dt, 1e-3)) * 0.681818
         # Carry / stickhandle occlusion — not slapshot blackouts (those stay linear/Viterbi)
-        carry_like = (spd_mph <= 28.0 and dist <= 28.0) or (spd_mph <= 40.0 and dist <= 14.0)
-        if not carry_like:
+        carry_like = (
+            dt <= 0.90
+            and ((spd_mph <= 28.0 and dist <= 28.0) or (spd_mph <= 40.0 and dist <= 14.0))
+        )
+        # Board-corridor rim/pass: YOLO dies on glass stanchions / kickplate
+        # (CHI@FLA 6382220921112 @~8s: puck (-33,22)→(-76,4) dark 0.87s)
+        board_like = (
+            (abs(ya) >= 18.0 or abs(yb) >= 18.0)
+            and dist <= 55.0
+            and spd_mph <= 55.0
+            and dt <= 1.20
+        )
+        if not (carry_like or board_like):
             continue
+        blade_max_d = 8.0 if board_like and not carry_like else 4.0
         # Mid calibrated frames
         mids = [f for f in sorted(H_i2f_map.keys()) if fa < int(f) < fb and H_i2f_map.get(f) is not None]
         for fidx in mids:
             H = H_i2f_map[int(fidx)]
+            if H is None:
+                continue
+            try:
+                H = np.asarray(H, dtype=np.float64)
+                if H.shape != (3, 3) or not np.isfinite(H).all():
+                    continue
+            except Exception:
+                continue
             alpha = (int(fidx) - fa) / max(fb - fa, 1)
             ex = xa + alpha * (xb - xa)
             ey = ya + alpha * (yb - ya)
             blades = _blade_ice_points_ft(sticks_by_frame, int(fidx), H, frame_wh)
-            if not blades:
-                continue
-            # Blade nearest expected coast point, must be close (far-side-of-blade, not random stick)
+            # Blade nearest expected coast point
             best = None
             for bx, by, bsc, btm in blades:
                 d = math.hypot(bx - ex, by - ey)
-                if d > 4.0:
+                if d > blade_max_d:
                     continue
-                rank = (4.0 - d) + 0.4 * bsc
+                rank = (blade_max_d - d) + 0.4 * bsc
                 if best is None or rank > best[0]:
                     best = (rank, bx, by, bsc)
-            if best is None:
+            # Board corridor: if no blade in range, keep linear ice coast (puck still on ice)
+            if best is None and board_like:
+                bx, by, bsc = ex, ey, 0.48
+            elif best is None:
                 continue
-            _, bx, by, bsc = best
+            else:
+                _, bx, by, bsc = best
             try:
                 pxy = np.linalg.inv(H) @ np.array([bx, by, 1.0], dtype=np.float64)
                 if abs(pxy[2]) < 1e-8:
                     continue
                 bpx, bpy = float(pxy[0] / pxy[2]), float(pxy[1] / pxy[2])
             except Exception:
-                continue
+                if board_like:
+                    bpx, bpy = float("nan"), float("nan")
+                else:
+                    continue
             t = float(fidx) * dt_nom
             cur = new_rows.get(int(fidx))
+            fill_sc = 0.58 if best is not None else 0.48
             if cur is None:
-                new_rows[int(fidx)] = {
-                    "frame": int(fidx), "px": bpx, "py": bpy,
-                    "x_ft": bx, "y_ft": by, "score": 0.58, "t": t,
+                row = {
+                    "frame": int(fidx), "x_ft": bx, "y_ft": by, "score": fill_sc, "t": t,
                 }
+                if np.isfinite(bpx) and np.isfinite(bpy):
+                    row["px"], row["py"] = bpx, bpy
+                else:
+                    row["px"], row["py"] = np.nan, np.nan
+                new_rows[int(fidx)] = row
                 injected += 1
             elif float(cur.get("score", 0.0)) < 0.42:
-                if math.hypot(float(cur["x_ft"]) - bx, float(cur["y_ft"]) - by) <= 4.0:
-                    new_rows[int(fidx)] = {
-                        "frame": int(fidx), "px": bpx, "py": bpy,
-                        "x_ft": bx, "y_ft": by,
-                        "score": max(0.58, float(cur.get("score", 0.0))),
+                if math.hypot(float(cur["x_ft"]) - bx, float(cur["y_ft"]) - by) <= blade_max_d:
+                    row = {
+                        "frame": int(fidx), "x_ft": bx, "y_ft": by,
+                        "score": max(fill_sc, float(cur.get("score", 0.0))),
                         "t": t,
                     }
+                    if np.isfinite(bpx) and np.isfinite(bpy):
+                        row["px"], row["py"] = bpx, bpy
+                    else:
+                        row["px"] = cur.get("px", np.nan)
+                        row["py"] = cur.get("py", np.nan)
+                    new_rows[int(fidx)] = row
                     snapped += 1
 
     out = pd.DataFrame(list(new_rows.values())).sort_values("frame").reset_index(drop=True)
@@ -622,6 +673,14 @@ class RenderState:
         self.speed_ema: dict[int, float] = {}
         self.speed_shown: dict[int, bool] = {}
         self.puck_trail_ft: list[tuple[float, float]] = []
+        self.playlog_key: tuple | None = None
+        self.playlog_sprite: np.ndarray | None = None
+        self.playlog_origin: tuple[int, int] = (0, 0)
+        self.minimap_base_key: tuple | None = None
+        self.minimap_base: Image.Image | None = None
+
+
+_FONT_CACHE: dict[tuple[int, bool], ImageFont.ImageFont] = {}
 
 
 def _load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -637,13 +696,41 @@ def _load_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFo
             "/System/Library/Fonts/HelveticaNeue.ttc",
         ]
     )
+    key = (int(size), bool(bold))
+    hit = _FONT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    font: ImageFont.ImageFont = ImageFont.load_default()
     for p in candidates:
         if Path(p).exists():
             try:
-                return ImageFont.truetype(p, size=size)
+                font = ImageFont.truetype(p, size=size)
+                break
             except Exception:
                 continue
-    return ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+
+def _blend_rgba(bgr: np.ndarray, rgba: np.ndarray | Image.Image, x: int, y: int) -> None:
+    """Alpha-composite a small RGBA sprite onto a BGR frame. No full-frame copy."""
+    if isinstance(rgba, Image.Image):
+        rgba = np.asarray(rgba)
+    if rgba is None or rgba.size == 0:
+        return
+    h, w = rgba.shape[:2]
+    H, W = bgr.shape[:2]
+    x0, y0 = max(0, int(x)), max(0, int(y))
+    x1, y1 = min(W, int(x) + w), min(H, int(y) + h)
+    if x1 <= x0 or y1 <= y0:
+        return
+    crop = rgba[y0 - int(y) : y0 - int(y) + (y1 - y0), x0 - int(x) : x0 - int(x) + (x1 - x0)]
+    a = crop[:, :, 3:4].astype(np.float32) * (1.0 / 255.0)
+    if float(a.max()) <= 0.0:
+        return
+    src = crop[:, :, 2::-1].astype(np.float32)
+    roi = bgr[y0:y1, x0:x1]
+    bgr[y0:y1, x0:x1] = (roi.astype(np.float32) * (1.0 - a) + src * a).astype(np.uint8)
 
 
 def _project_pts(pts_ft: np.ndarray, H_p2i: np.ndarray) -> np.ndarray:
@@ -701,33 +788,39 @@ def _draw_projected_polyline(
         cv2.polylines(overlay, [np.round(seg).astype(np.int32)], closed and bool(in_bounds.all()), color_bgr, thickness, cv2.LINE_AA)
 
 
-def draw_homography_overlay(frame_bgr: np.ndarray, H_p2i: np.ndarray, alpha: float = 0.50) -> np.ndarray:
-    """Project NHL rink lines, circles, creases, and boards onto the ice in warm gold, clipped to ice."""
+def draw_homography_overlay(frame_bgr: np.ndarray, H_p2i: np.ndarray, alpha: float = 0.28) -> np.ndarray:
+    """Project NHL rink geometry onto ice — thin cool lines, low opacity (clipped to ice)."""
     overlay = np.zeros_like(frame_bgr)
-    gold_bgr = (GOLD_LINE[2], GOLD_LINE[1], GOLD_LINE[0])
+    ice_bgr = (ICE_LINE[2], ICE_LINE[1], ICE_LINE[0])
+    blue_bgr = (BLUE_LINE_COL[2], BLUE_LINE_COL[1], BLUE_LINE_COL[0])
+    crease_bgr = (CREASE_LINE[2], CREASE_LINE[1], CREASE_LINE[0])
 
-    # Boards perimeter
-    _draw_projected_polyline(overlay, _rink_perimeter_pts(18), H_p2i, gold_bgr, thickness=2, closed=True)
+    # Boards — hairline cool white
+    _draw_projected_polyline(overlay, _rink_perimeter_pts(18), H_p2i, ice_bgr, thickness=1, closed=True)
 
-    # Center, blue, and goal lines
-    for x in (0.0, -25.0, 25.0):
+    # Center line (soft white)
+    pts = np.column_stack([np.full(40, 0.0), np.linspace(-RINK_HALF_WID, RINK_HALF_WID, 40)])
+    _draw_projected_polyline(overlay, pts, H_p2i, ice_bgr, thickness=1)
+    # Blue lines
+    for x in (-25.0, 25.0):
         pts = np.column_stack([np.full(40, x), np.linspace(-RINK_HALF_WID, RINK_HALF_WID, 40)])
-        _draw_projected_polyline(overlay, pts, H_p2i, gold_bgr, thickness=2)
+        _draw_projected_polyline(overlay, pts, H_p2i, blue_bgr, thickness=1)
+    # Goal lines
     for x in (-89.0, 89.0):
         pts = np.column_stack([np.full(30, x), np.linspace(-36.5, 36.5, 30)])
-        _draw_projected_polyline(overlay, pts, H_p2i, gold_bgr, thickness=2)
+        _draw_projected_polyline(overlay, pts, H_p2i, ice_bgr, thickness=1)
 
-    # Center circle + 4 faceoff circles
+    # Center circle + faceoff circles — thinner than boards
     ang = np.linspace(0, 2 * np.pi, 65)
     for cx, cy in [(0.0, 0.0)] + FACEOFF_CIRCLES:
         cpts = np.column_stack([cx + 15.0 * np.cos(ang), cy + 15.0 * np.sin(ang)])
-        _draw_projected_polyline(overlay, cpts, H_p2i, gold_bgr, thickness=2, closed=True)
+        _draw_projected_polyline(overlay, cpts, H_p2i, ice_bgr, thickness=1, closed=True)
 
-    # Goal creases (6 ft radius semicircles)
+    # Goal creases
     for gx, sign in [(-89.0, 1.0), (89.0, -1.0)]:
         ca = np.linspace(-np.pi / 2, np.pi / 2, 24)
         cpts = np.column_stack([gx + sign * 6.0 * np.cos(ca), 6.0 * np.sin(ca)])
-        _draw_projected_polyline(overlay, cpts, H_p2i, gold_bgr, thickness=2)
+        _draw_projected_polyline(overlay, cpts, H_p2i, crease_bgr, thickness=1)
 
     # Clip projected lines to bright ice region (computed at 1/4 res for speed at 4K)
     h, w = frame_bgr.shape[:2]
@@ -738,11 +831,10 @@ def draw_homography_overlay(frame_bgr: np.ndarray, H_p2i: np.ndarray, alpha: flo
     ice = cv2.resize(ice_s, (w, h), interpolation=cv2.INTER_NEAREST)
     ov_gray = cv2.cvtColor(overlay, cv2.COLOR_BGR2GRAY)
     mask = cv2.bitwise_and(ov_gray, ice)
-    out = frame_bgr.copy()
     ys, xs = np.nonzero(mask)
     if len(ys):
-        out[ys, xs] = (frame_bgr[ys, xs] * (1.0 - alpha) + overlay[ys, xs] * alpha).astype(np.uint8)
-    return out
+        frame_bgr[ys, xs] = (frame_bgr[ys, xs] * (1.0 - alpha) + overlay[ys, xs] * alpha).astype(np.uint8)
+    return frame_bgr
 
 
 def draw_trails_and_vectors(
@@ -753,7 +845,7 @@ def draw_trails_and_vectors(
     trail_len: int = 10,
 ) -> tuple[np.ndarray, dict[int, float]]:
     """Draw fading skating trails (jump-gated) and compute OLS ground-plane speeds; return {track_id: mph}."""
-    out = frame_bgr.copy()
+    out = frame_bgr
     speeds_mph: dict[int, float] = {}
     if H_p2i is None or all_players_df is None or not len(all_players_df):
         return out, speeds_mph
@@ -768,7 +860,9 @@ def draw_trails_and_vectors(
     for _, row in cur.iterrows():
         tid = int(row["track_id"])
         role = int(row.get("role_cid", 4))
-        team = str(row.get("team", "UNK")) if role != 6 else "REF"
+        if role == 6:
+            continue
+        team = str(row.get("team", "UNK"))
         rgb = TEAM_COLORS.get(team, TEAM_COLORS["UNK"])
         bgr = (rgb[2], rgb[1], rgb[0])
 
@@ -878,7 +972,7 @@ def draw_player_rings(
     H_p2i: np.ndarray | None,
 ) -> np.ndarray:
     """Draw perspective-accurate ground-plane rings under each player's skates."""
-    out = frame_bgr.copy()
+    out = frame_bgr
     H_img, W_img = out.shape[:2]
     ang = np.linspace(0, 2 * np.pi, 40)
     players_df = _filter_drawable_players(players_df)
@@ -896,7 +990,9 @@ def draw_player_rings(
 
     for _, row in players_df.iterrows():
         role = int(row.get("role_cid", 4))
-        team = str(row.get("team", "UNK")) if role != 6 else "REF"
+        if role == 6:
+            continue
+        team = str(row.get("team", "UNK"))
         rgb = TEAM_COLORS.get(team, TEAM_COLORS["UNK"])
         bgr = (rgb[2], rgb[1], rgb[0])
 
@@ -939,7 +1035,7 @@ def draw_puck_and_sticks(
     H_p2i: np.ndarray | None = None,
     state: RenderState | None = None,
 ) -> np.ndarray:
-    out = frame_bgr.copy()
+    out = frame_bgr
     H_img, W_img = out.shape[:2]
     scale = max(1.0, W_img / 1280.0)
 
@@ -1028,8 +1124,28 @@ def draw_puck_and_sticks(
     return out
 
 
+def _pretty_system_line(system_info: dict | None) -> str:
+    if not system_info:
+        return ""
+    off_s = str(system_info.get("off_system", "") or "")
+    def_s = str(system_info.get("def_system", "") or "")
+    rush = str(system_info.get("rush", "NONE") or "NONE")
+    if not def_s or def_s == "INSUFFICIENT":
+        return ""
+
+    def _words(s: str) -> str:
+        s = s.replace("NZ_", "").replace("_", " ").replace("(", " ").replace(")", "")
+        return " ".join(w if any(ch.isdigit() for ch in w) else w.capitalize() for w in s.split())
+
+    if rush != "NONE":
+        return f"{rush} Rush"
+    off_clean = "" if off_s in ("", "INSUFFICIENT", "NZ_TRANSITION") else _words(off_s)
+    parts = [p for p in (off_clean, _words(def_s)) if p]
+    return "  ·  ".join(parts)
+
+
 def _draw_minimap(
-    canvas: Image.Image,
+    frame_wh: tuple[int, int],
     players_df: pd.DataFrame,
     pucks_df: pd.DataFrame | None,
     margin: int = 20,
@@ -1037,42 +1153,33 @@ def _draw_minimap(
     events_df: pd.DataFrame | None = None,
     t_sec: float | None = None,
     system_info: dict | None = None,
-) -> None:
-    """Draw a sleek frosted-glass 2D NHL tactical rink minimap in the bottom-right."""
+    state: RenderState | None = None,
+) -> tuple[np.ndarray, tuple[int, int]] | None:
+    """Frosted rink minimap sprite, bottom-right. Ice markings are cached; dots are per frame."""
+    frame_w, frame_h = frame_wh
     map_h = int(round(map_w * (85.0 / 200.0)))
-    x0 = canvas.width - map_w - margin
-    y0 = canvas.height - map_h - margin
+    scale = max(1.0, frame_w / 1280.0)
+    sys_txt = _pretty_system_line(system_info)
+    sh = int(round(24 * scale)) if sys_txt else 0
+    gap = int(round(6 * scale)) if sys_txt else 0
+    y0 = sh + gap
+    x0 = 0
     r_px = int(round(CORNER_R / 200.0 * map_w))
+    sprite_w = map_w + 8
+    sprite_h = y0 + map_h + 8
 
     def ft2px(xf: float, yf: float) -> tuple[float, float]:
-        # Match broadcast camera orientation: x in [-100, 100] left->right, y in [-42.5, 42.5] far(top)->near(bottom)
         ux = (xf + RINK_HALF_LEN) / (2.0 * RINK_HALF_LEN)
         uy = (yf + RINK_HALF_WID) / (2.0 * RINK_HALF_WID)
         return (x0 + ux * map_w, y0 + uy * map_h)
 
-    ov = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    ov = Image.new("RGBA", (sprite_w, sprite_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
-
-    # Compact tactical system pill neatly tucked above minimap (clean editorial style)
-    if system_info:
-        off_s = str(system_info.get("off_system", ""))
-        def_s = str(system_info.get("def_system", ""))
-        rush = str(system_info.get("rush", "NONE"))
-        strength = str(system_info.get("strength", ""))
-        if def_s and def_s != "INSUFFICIENT":
-            scale = max(1.0, canvas.width / 1280.0)
-            font_sys = _load_font(int(round(11 * scale)), bold=True)
-            if rush and rush != "NONE":
-                sys_txt = f"{rush} Rush"
-            else:
-                def_clean = def_s.replace("_", " ").title()
-                off_clean = off_s.replace("_", " ").title() if (off_s and off_s != "INSUFFICIENT" and off_s != "NZ_TRANSITION") else ""
-                parts = [p for p in [off_clean, def_clean] if p]
-                sys_txt = "  ·  ".join(parts)
-            sh = int(round(24 * scale))
-            sy0 = y0 - sh - int(round(6 * scale))
-            d.rounded_rectangle([x0, sy0, x0 + map_w, sy0 + sh], radius=int(round(7 * scale)), fill=(15, 20, 30, 212), outline=(255, 255, 255, 28), width=1)
-            d.text((x0 + int(11 * scale), sy0 + int(5 * scale)), sys_txt, font=font_sys, fill=(226, 232, 240, 240))
+    if sys_txt:
+        font_sys = _load_font(int(round(11 * scale)), bold=True)
+        d.rounded_rectangle([x0, 0, x0 + map_w, sh], radius=int(round(7 * scale)), fill=(15, 20, 30, 212), outline=(255, 255, 255, 28), width=1)
+        shown = sys_txt if d.textlength(sys_txt, font=font_sys) <= map_w - 22 else _ellipsize(d, sys_txt, font_sys, map_w - 22)
+        d.text((x0 + int(11 * scale), int(5 * scale)), shown, font=font_sys, fill=(226, 232, 240, 240))
 
     # Soft drop shadow
     d.rounded_rectangle([x0 + 3, y0 + 5, x0 + map_w + 3, y0 + map_h + 5], radius=r_px, fill=(15, 23, 42, 110))
@@ -1113,7 +1220,9 @@ def _draw_minimap(
         yf = float(np.clip(yf, -RINK_HALF_WID + 2, RINK_HALF_WID - 2))
         px, py = ft2px(xf, yf)
         role = int(row.get("role_cid", 4))
-        team = str(row.get("team", "UNK")) if role != 6 else "REF"
+        if role == 6:
+            continue
+        team = str(row.get("team", "UNK"))
         rgb = TEAM_COLORS.get(team, TEAM_COLORS["UNK"])
         rad = 4.5 if role != 6 else 3.2
         d.ellipse([px - rad - 1, py - rad - 1, px + rad + 1, py + rad + 1], fill=(255, 255, 255, 240))
@@ -1128,7 +1237,8 @@ def _draw_minimap(
             d.ellipse([px - 4.5, py - 4.5, px + 4.5, py + 4.5], fill=(*PUCK_GLOW, 220))
             d.ellipse([px - 2.5, py - 2.5, px + 2.5, py + 2.5], fill=(15, 23, 42, 255))
 
-    canvas.alpha_composite(ov)
+    origin = (int(frame_w - margin - map_w), int(frame_h - margin - (y0 + map_h)))
+    return np.asarray(ov), origin
 
 
 EVENT_COLORS: dict[str, tuple[int, int, int]] = {
@@ -1142,6 +1252,13 @@ EVENT_COLORS: dict[str, tuple[int, int, int]] = {
     "ENTRY_DENIAL": (14, 165, 233),
     "DUMP_IN_RECOVERY": (34, 211, 238),
     "PASS_COMPLETE": (16, 185, 129),
+    "BOARD_PASS": (16, 185, 129),
+    "DROP_PASS": (16, 185, 129),
+    "BREAKOUT_PASS": (16, 185, 129),
+    "HIGH_TO_LOW_PASS": (16, 185, 129),
+    "LOW_TO_HIGH_PASS": (16, 185, 129),
+    "D_TO_D_PASS": (16, 185, 129),
+    "STRETCH_PASS": (16, 185, 129),
     "ROYAL_ROAD_PASS": (250, 204, 21),
     "TURNOVER": (168, 85, 247),
     "PUCK_BATTLE": (245, 158, 11),
@@ -1151,7 +1268,29 @@ EVENT_COLORS: dict[str, tuple[int, int, int]] = {
 
 
 def _clean_tid(tid: int) -> int:
-    return int(tid) % 1000 if int(tid) >= 1000 else int(tid)
+    """Shot-offset track ids are tid + shot*1000. NHL player ids stay intact."""
+    n = int(tid)
+    if 1000 <= n < 100_000:
+        return n % 1000
+    return n
+
+
+def _pretty_token(tok: str) -> str:
+    tok = str(tok or "").strip()
+    m = re.fullmatch(r"#?(\d+)", tok)
+    if not m:
+        return tok
+    return f"#{_clean_tid(int(m.group(1)))}"
+
+
+def _pass_route(sub: str) -> str:
+    if "->" not in sub:
+        return ""
+    a, b = sub.split("->", 1)
+    return f"{_pretty_token(a)} → {_pretty_token(b)}"
+
+
+_SHOT_SUB = re.compile(r"^(CREASE|SLOT|POINT|CIRCLE)_SHOT(?:_(SOG|WIDE|BLOCKED|MISS))?$", re.I)
 
 
 def _display_num(row) -> int:
@@ -1166,7 +1305,6 @@ def _display_num(row) -> int:
 
 def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = None) -> tuple[str, str, str]:
     """Return (team_abbrev, clean_title, right_stat) for the editorial broadcast play log."""
-    import re
     ev = str(er.get("event", ""))
     sub = str(er.get("subtype", "") or "")
     team = str(er.get("team", "") or "")
@@ -1185,6 +1323,8 @@ def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = N
         "HIGH_TO_LOW_PASS": "High-to-Low Pass",
         "D_TO_D_PASS": "D-to-D Pass",
         "STRETCH_PASS": "Stretch Pass",
+        "BOARD_PASS": "Board Pass",
+        "DROP_PASS": "Drop Pass",
         "TURNOVER": "Turnover",
         "SHOT_ATTEMPT": "Shot",
         "GOAL": "Goal",
@@ -1199,13 +1339,18 @@ def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = N
         "ICING": "Icing",
     }
     base = title_map.get(ev, ev.replace("_", " ").title())
-    if ev == "SHOT_ATTEMPT" and sub_c:
-        title = sub_c.replace("_", " ").title()
+    shot_m = _SHOT_SUB.match(sub_c) if ev == "SHOT_ATTEMPT" else None
+    route = _pass_route(sub_c) if "PASS" in ev else ""
+    if shot_m:
+        title = f"{shot_m.group(1).title()} Shot"
+    elif route:
+        title = f"{base}  {route}"
     elif ev in ("ZONE_ENTRY", "ZONE_EXIT") and sub_c:
         title = f"{sub_c.replace('_', ' ').title()} {base}"
     elif ev == "TURNOVER" and sub_c:
         kind = "Takeaway" if "TAKEAWAY" in sub_c.upper() else ("Intercept" if "INTERCEPT" in sub_c.upper() else "Turnover")
-        title = kind
+        who = re.search(r"#\d+|\bS\d+\b", sub_c)
+        title = f"{kind} {_pretty_token(who.group(0))}" if who else kind
     else:
         title = base
 
@@ -1217,32 +1362,75 @@ def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = N
             kv[k.strip()] = v.strip()
     if ev == "SHOT_ATTEMPT" and "xG" in kv:
         v_str = kv.get("v", "").replace("mph", " mph")
-        stat = f"{v_str} · xG {kv['xG']}" if v_str else f"xG {kv['xG']}"
+        outcome = (shot_m.group(2) or kv.get("outcome") or "").upper() if shot_m else (kv.get("outcome") or "")
+        bits = [b for b in (outcome, v_str, f"xG {kv['xG']}" if kv.get("xG") else "") if b]
+        stat = " · ".join(bits)
     else:
         stat = kv.get("v") or kv.get("len") or kv.get("dist") or kv.get("dy") or kv.get("dur") or kv.get("gap") or ""
         stat = stat.replace("mph", " mph").replace("ft", " ft")
     return t_lbl, title, stat
 
 
+def _ellipsize(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
+    if max_w <= 8 or not text:
+        return ""
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid].rstrip() + "…", font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    cut = text[:lo].rstrip()
+    return (cut + "…") if cut else ""
+
+
+def _events_up_to(events_df: pd.DataFrame, t_sec: float, state: RenderState | None) -> pd.DataFrame:
+    if state is None:
+        return events_df[events_df["t"] <= t_sec].sort_values("t")
+    if getattr(state, "_ev_id", None) is not id(events_df):
+        evs = events_df.sort_values("t").reset_index(drop=True)
+        state._ev_id = id(events_df)
+        state._ev_t = evs["t"].to_numpy(dtype=np.float64)
+        state._ev_df = evs
+    idx = int(np.searchsorted(state._ev_t, float(t_sec), side="right"))
+    return state._ev_df.iloc[:idx]
+
+
 def _draw_events_overlay(
-    canvas: Image.Image,
+    frame_wh: tuple[int, int],
     events_df: pd.DataFrame | None,
     t_sec: float | None,
     H_p2i: np.ndarray | None = None,
     team_logos: dict[str, Image.Image] | None = None,
     team_names: dict[str, str] | None = None,
-) -> None:
-    """Draw a clean, editorial broadcast play-log card in the bottom-left (zero sci-fi ice overlays)."""
+    state: RenderState | None = None,
+) -> tuple[np.ndarray, tuple[int, int]] | None:
+    """Play-log card sprite. Rebuilt only when the visible rows or the 3s highlight change."""
     if events_df is None or not len(events_df) or t_sec is None:
-        return
-
-    past = events_df[events_df["t"] <= t_sec].sort_values("t")
+        return None
+    frame_w, frame_h = frame_wh
+    past = _events_up_to(events_df, float(t_sec), state)
     if not len(past):
-        return
+        return None
+    scale = max(1.0, frame_w / 1280.0)
+    tail = past.tail(4)
+    hot = (float(t_sec) - float(tail["t"].iloc[-1])) <= 3.0
+    key = (
+        tuple(
+            (str(r.event), str(r.subtype), str(r.team), round(float(r.t), 3))
+            for r in tail.itertuples(index=False)
+        ),
+        hot,
+        round(scale, 3),
+        int(frame_w),
+        int(frame_h),
+    )
+    if state is not None and state.playlog_key == key and state.playlog_sprite is not None:
+        return state.playlog_sprite, state.playlog_origin
 
-    ov = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-    scale = max(1.0, canvas.width / 1280.0)
     font_hdr = _load_font(int(round(11 * scale)), bold=True)
     font_team = _load_font(int(round(13 * scale)), bold=True)
     font_title = _load_font(int(round(14 * scale)), bold=False)
@@ -1262,12 +1450,14 @@ def _draw_events_overlay(
     hdr_h = int(round(30 * scale))
     row_h = int(round(38 * scale))
     pad_b = int(round(8 * scale))
-    panel_w = int(round(415 * scale))
+    panel_w = int(round(460 * scale))
     panel_h = hdr_h + n_rows * row_h + pad_b
-
-    x0 = int(round(22 * scale))
-    y1 = canvas.height - int(round(22 * scale))
-    y0 = y1 - panel_h
+    pad_s = int(round(8 * scale))
+    x0 = 0
+    y0 = 0
+    y1 = panel_h
+    ov = Image.new("RGBA", (panel_w + pad_s, panel_h + pad_s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
     rad = int(round(12 * scale))
 
     # Deep drop shadow + frosted broadcast-grade charcoal card
@@ -1332,8 +1522,14 @@ def _draw_events_overlay(
             d.text((tx, ry0 + int(round(10 * scale))), t_lbl, font=font_team, fill=(226, 232, 240, 245 if (is_latest or is_goal) else 165))
             tx += int(round(38 * scale))
 
+        title_font = font_title_b if (is_latest or is_goal) else font_title
         title_col = (254, 240, 138, 255) if is_goal else ((255, 255, 255, 255) if is_latest else (186, 198, 214, 225))
-        d.text((tx, ry0 + int(round(10 * scale))), title, font=font_title_b if (is_latest or is_goal) else font_title, fill=title_col)
+        title_max = panel_w - (tx - x0) - int(round(16 * scale))
+        if stat:
+            sb_pre = d.textbbox((0, 0), stat, font=font_stat)
+            title_max -= (sb_pre[2] - sb_pre[0]) + int(round(28 * scale))
+        title = _ellipsize(d, title, title_font, max(24, title_max))
+        d.text((tx, ry0 + int(round(10 * scale))), title, font=title_font, fill=title_col)
 
         if stat:
             sb = d.textbbox((0, 0), stat, font=font_stat)
@@ -1356,11 +1552,17 @@ def _draw_events_overlay(
             d.rounded_rectangle([pill_x0, pill_y0, pill_x1, pill_y1], radius=int(round(6 * scale)), fill=p_bg)
             d.text((pill_x0 + px_pad, pill_y0 + py_pad - int(round(1 * scale))), stat, font=font_stat, fill=p_fg)
 
-    canvas.alpha_composite(ov)
+    origin = (int(round(22 * scale)), int(frame_h - int(round(22 * scale)) - panel_h))
+    sprite = np.asarray(ov)
+    if state is not None:
+        state.playlog_key = key
+        state.playlog_sprite = sprite
+        state.playlog_origin = origin
+    return sprite, origin
 
 
 def _draw_pills_and_hud(
-    canvas: Image.Image,
+    frame_bgr: np.ndarray,
     players_df: pd.DataFrame,
     residual_ft: float | None = None,
     speeds_mph: dict[int, float] | None = None,
@@ -1369,13 +1571,11 @@ def _draw_pills_and_hud(
     H_p2i: np.ndarray | None = None,
     state: RenderState | None = None,
 ) -> None:
-    """Draw team logos inside skate rings + temporally damped floating pill badges + bottom-left HUD."""
-    ov = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-    scale = max(1.0, canvas.width / 1280.0)
+    """Stamp skate logos and name pills as small sprites. No full-frame PIL buffer."""
+    frame_h, frame_w = frame_bgr.shape[:2]
+    meas = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    scale = max(1.0, frame_w / 1280.0)
     font_pill = _load_font(int(round(13 * scale)), bold=True)
-    font_hud_title = _load_font(int(round(14 * scale)), bold=True)
-    font_hud_sub = _load_font(int(round(11 * scale)), bold=False)
 
     # Pre-scale logos once for ground rings (perspective-flattened) and pill badges
     ring_logos: dict[str, Image.Image] = {}
@@ -1430,8 +1630,8 @@ def _draw_pills_and_hud(
                 fx, fy = int(round(row["foot_x_px"])), int(round(row["foot_y_px"]))
             else:
                 fx, fy = None, None
-            if fx is not None and 0 <= fx < canvas.width and 0 <= fy < canvas.height:
-                ov.alpha_composite(rl, (fx - rl.width // 2, fy - rl.height // 2))
+            if fx is not None and 0 <= fx < frame_w and 0 <= fy < frame_h:
+                _blend_rgba(frame_bgr, rl, fx - rl.width // 2, fy - rl.height // 2)
 
         # Temporal speed EMA + hysteresis (eliminates pill width jumping / flicker!)
         raw_spd = (speeds_mph or {}).get(tid)
@@ -1454,7 +1654,7 @@ def _draw_pills_and_hud(
         base = f"G #{disp_tid}" if role == 3 else f"#{disp_tid} {t_lbl}"
         label = f"{base} · {spd:.0f} mph" if (show_spd and spd is not None) else base
 
-        bbox = d.textbbox((0, 0), label, font=font_pill)
+        bbox = meas.textbbox((0, 0), label, font=font_pill)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
         pad_x, pad_y = int(8 * scale), int(4 * scale)
         has_logo = team in pill_logos
@@ -1462,7 +1662,7 @@ def _draw_pills_and_hud(
         pw, ph = tw + 2 * pad_x + logo_w, max(th + 2 * pad_y, int(20 * scale))
 
         cx = 0.5 * (float(row["x1"]) + float(row["x2"]))
-        targ_x = float(np.clip(cx - pw / 2.0, 8, canvas.width - pw - 8))
+        targ_x = float(np.clip(cx - pw / 2.0, 8, frame_w - pw - 8))
         targ_y = float(max(8, float(row["y1"]) - ph - 8.0 * scale))
 
         # Gentle repulsion (max 2 steps so labels never fly away)
@@ -1486,21 +1686,14 @@ def _draw_pills_and_hud(
         px1, py1 = int(round(targ_x)), int(round(targ_y))
         placed.append((px1, py1, px1 + pw, py1 + ph))
 
-        # Shadow + frosted pill
-        d.rounded_rectangle([px1 + 1, py1 + 2, px1 + pw + 1, py1 + ph + 2], radius=int(7 * scale), fill=(15, 23, 42, 120))
-        d.rounded_rectangle(
-            [px1, py1, px1 + pw, py1 + ph],
-            radius=int(7 * scale),
-            fill=(*rgb, 226),
-            outline=(255, 255, 255, 145),
-            width=1,
-        )
+        pill = Image.new("RGBA", (pw + 2, ph + 3), (0, 0, 0, 0))
+        pdw = ImageDraw.Draw(pill)
+        pdw.rounded_rectangle([1, 2, pw + 1, ph + 2], radius=int(7 * scale), fill=(15, 23, 42, 120))
+        pdw.rounded_rectangle([0, 0, pw, ph], radius=int(7 * scale), fill=(*rgb, 226), outline=(255, 255, 255, 145), width=1)
         if has_logo:
-            pl = pill_logos[team]
-            ov.alpha_composite(pl, (px1 + pad_x - 2, py1 + (ph - pl.height) // 2))
-        d.text((px1 + pad_x + logo_w, py1 + (ph - th) // 2 - 1), label, font=font_pill, fill=(255, 255, 255, 255))
-
-    canvas.alpha_composite(ov)
+            pill.alpha_composite(pill_logos[team], (pad_x - 2, (ph - pill_logos[team].height) // 2))
+        pdw.text((pad_x + logo_w, (ph - th) // 2 - 1), label, font=font_pill, fill=(255, 255, 255, 255))
+        _blend_rgba(frame_bgr, pill, px1, py1)
 
 
 def recover_H_from_players(players_df: pd.DataFrame) -> np.ndarray | None:
@@ -1535,28 +1728,33 @@ def render_modern_frame(
         H_p2i = recover_H_from_players(players_df)
     img = frame_bgr.copy()
     if H_p2i is not None:
-        img = draw_homography_overlay(img, H_p2i, alpha=0.52)
+        img = draw_homography_overlay(img, H_p2i, alpha=0.26)
     speeds_mph: dict[int, float] = {}
     if all_players_df is not None and frame_idx is not None:
         img, speeds_mph = draw_trails_and_vectors(img, all_players_df, frame_idx, H_p2i)
     img = draw_player_rings(img, players_df, H_p2i)
     img = draw_puck_and_sticks(img, sticks_df, pucks_df, H_p2i=H_p2i, state=state)
 
-    canvas = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)).convert("RGBA")
     _draw_pills_and_hud(
-        canvas, players_df, residual_ft=residual_ft, speeds_mph=speeds_mph,
+        img, players_df, residual_ft=residual_ft, speeds_mph=speeds_mph,
         team_logos=team_logos, team_names=team_names, H_p2i=H_p2i, state=state,
     )
-    _draw_events_overlay(
-        canvas, events_df=events_df, t_sec=t_sec, H_p2i=H_p2i,
-        team_logos=team_logos, team_names=team_names,
+    card = _draw_events_overlay(
+        (img.shape[1], img.shape[0]), events_df, t_sec,
+        team_logos=team_logos, team_names=team_names, state=state,
     )
-    _draw_minimap(
-        canvas, players_df, pucks_df,
-        map_w=int(round(300 * max(1.0, canvas.width / 1280.0))),
-        events_df=events_df, t_sec=t_sec, system_info=system_info,
+    if card is not None:
+        sprite, (cx, cy) = card
+        _blend_rgba(img, sprite, cx, cy)
+    mini = _draw_minimap(
+        (img.shape[1], img.shape[0]), players_df, pucks_df,
+        map_w=int(round(300 * max(1.0, img.shape[1] / 1280.0))),
+        system_info=system_info, state=state,
     )
-    return cv2.cvtColor(np.array(canvas.convert("RGB")), cv2.COLOR_RGB2BGR)
+    if mini is not None:
+        msprite, (mx, my) = mini
+        _blend_rgba(img, msprite, mx, my)
+    return img
 
 
 def main() -> None:

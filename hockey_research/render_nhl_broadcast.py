@@ -34,6 +34,59 @@ import rink_tracker as RT  # noqa: E402
 import systems as SYS  # noqa: E402
 
 
+def _apply_continuous_puck_belief(
+    pk_df: pd.DataFrame,
+    pl_df: pd.DataFrame,
+    sticks_by_frame: dict,
+    H_i2f_map: dict,
+    frame_wh: tuple[int, int],
+    fps: float,
+    res_map: dict | None = None,
+) -> pd.DataFrame:
+    """Mode-conditioned physics belief so the puck never disappears across YOLO holes."""
+    try:
+        import puck_belief as PB
+    except ImportError:
+        print("PUCK_BELIEF SKIPPED: module not in this checkout", flush=True)
+        return pk_df
+    if pk_df is None or not len(pk_df):
+        return pk_df
+    # Strip prior belief fills so we re-propagate from real detections only
+    pk_seed = pk_df
+    if "observed" in pk_df.columns:
+        pk_seed = pk_df[pk_df["observed"].fillna(False) | (pk_df["score"].fillna(0) >= 0.65)].copy()
+    elif "puck_mode" in pk_df.columns:
+        pk_seed = pk_df[pk_df["score"].fillna(0) >= 0.65].copy()
+    if pk_seed is None or len(pk_seed) < 3:
+        pk_seed = pk_df
+    try:
+        agx = EV._infer_attack_nets(pl_df) if pl_df is not None and len(pl_df) else {}
+    except Exception:
+        agx = {}
+    # Homography residual → far-side / weak-H blade gating inside CPB
+    res_clean: dict[int, float] = {}
+    if res_map:
+        for k, v in res_map.items():
+            if v is not None and np.isfinite(float(v)):
+                res_clean[int(k)] = float(v)
+    belief = PB.run_puck_belief(
+        pk_seed,
+        players_df=pl_df if pl_df is not None and len(pl_df) else None,
+        sticks_by_frame=sticks_by_frame or {},
+        H_i2f_map=H_i2f_map or {},
+        frame_wh=frame_wh,
+        fps=float(fps),
+        attack_gx=agx,
+        res_map=res_clean or None,
+    )
+    if belief is None or not len(belief):
+        return pk_df
+    out = PB.merge_belief_with_detections(pk_df, belief)
+    if "t" not in out.columns:
+        out["t"] = out["frame"].astype(float) / float(max(fps, 1.0))
+    return out
+
+
 def _resolve_puck_det_weights() -> tuple[Path, int]:
     """Colab specialist puck weights: prefer v2 (@1280) when present, else shipped v1 (@960)."""
     v2 = WEIGHTS / "yolo_ultralytics/puck_det_v2.pt"
@@ -201,7 +254,13 @@ def main() -> None:
     ap.add_argument("--away", default="SJS")
     ap.add_argument("--cache-dir", default="/Users/emilyfehr8/CascadeProjects/weights/hockey/runs/nhl_goal_233_v9_cache")
     ap.add_argument("--out", default="/Users/emilyfehr8/CascadeProjects/weights/hockey/runs/nhl_goal_233_custom_cv_v9_actions.mp4")
-    ap.add_argument("--out-width", type=int, default=3840, help="output width (3840 = 4K UHD)")
+    ap.add_argument("--out-width", type=int, default=0, help="0 = working width (no upscale). 3840 = 4K")
+    ap.add_argument(
+        "--work-width",
+        type=int,
+        default=0,
+        help="Decode width. 0 = source. 960 keeps a full highlight in memory on an 8GB machine.",
+    )
     ap.add_argument("--reuse-cache", action="store_true")
     ap.add_argument("--retrack-puck", action="store_true")
     ap.add_argument("--skip-render", action="store_true")
@@ -217,16 +276,27 @@ def main() -> None:
     cache = Path(args.cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
 
-    RM.TEAM_COLORS["HOME"] = RM.NHL_TEAM_COLORS[args.home]
-    RM.TEAM_COLORS["AWAY"] = RM.NHL_TEAM_COLORS[args.away]
+    hc, ac = RM.matchup_colors(args.home, args.away)
+    RM.TEAM_COLORS["HOME"] = hc
+    RM.TEAM_COLORS["AWAY"] = ac
     team_logos = {"HOME": RM.load_team_logo(args.home), "AWAY": RM.load_team_logo(args.away)}
     team_names = {"HOME": args.home, "AWAY": args.away}
 
     cap = cv2.VideoCapture(args.video)
     fps_in = cap.get(cv2.CAP_PROP_FPS) or 59.94
-    fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps_out = fps_in / args.stride
+    work_w = int(args.work_width)
+    if work_w > 0 and src_w > work_w:
+        work_h = int(round(src_h * work_w / src_w))
+        work_h -= work_h % 2
+        work_h = max(work_h, 2)
+    else:
+        work_w, work_h = src_w, src_h
+    fw, fh = work_w, work_h
+    if (fw, fh) != (src_w, src_h):
+        print(f"WORK SIZE: {src_w}x{src_h} → {fw}x{fh}", flush=True)
 
     frames_bgr, f_indices, grays = [], [], []
     cap.set(cv2.CAP_PROP_POS_FRAMES, args.start)
@@ -235,6 +305,8 @@ def main() -> None:
             ok, fr = cap.read()
             if not ok:
                 break
+            if fr.shape[1] != fw or fr.shape[0] != fh:
+                fr = cv2.resize(fr, (fw, fh), interpolation=cv2.INTER_AREA)
             frames_bgr.append(fr)
             f_indices.append(fidx)
             grays.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
@@ -1002,6 +1074,21 @@ def main() -> None:
             # Persist POST-tracking identities (players.csv stays pre-tracking for cache reuse)
             pl_df.to_csv(cache / "players_tracked.csv", index=False)
 
+    # Continuous Puck Belief — physics modes fill YOLO blackouts before events
+    if len(pk_df) and H_i2f_map:
+        c_w = 1280.0 if (len(pl_df) and float(pl_df["x2"].max()) <= 1285.0) else float(fw)
+        c_h = round(fh * (c_w / fw)) if c_w != float(fw) else float(fh)
+        pk_before = len(pk_df)
+        pk_df = _apply_continuous_puck_belief(
+            pk_df, pl_df, sticks_by_frame, H_i2f_map,
+            frame_wh=(int(c_w), int(c_h)), fps=float(fps_in),
+            res_map=res_map,
+        )
+        # Light sanitize: keep belief fills (score=0.60) but still kill true teleports
+        pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
+        if len(pk_df) != pk_before or "puck_mode" in pk_df.columns:
+            pk_df.to_csv(cache / "pucks.csv", index=False)
+
     # Run audited micro-event detector on live main-broadcast play (suppress true close-up replay).
     # GT failure (CHI@FLA clip1): shot0=preroll (0 events), shot1 live OZ FOV=53.5ft was killed by
     # med_fov<58 + break — emptied the play-log despite a tracked GOAL in shot1.
@@ -1124,11 +1211,13 @@ def main() -> None:
         return
 
     # Run stick shaft/blade detection when not already loaded from cache
-    if not sticks_by_frame:
+    shaft_w = WEIGHTS / "yolo_ultralytics/stick_shaft_seg_v1.pt"
+    blade_w = WEIGHTS / "yolo_ultralytics/stick_det_v3.pt"
+    if not sticks_by_frame and shaft_w.exists() and blade_w.exists():
         sticks_cache = cache / "sticks.json"
         dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-        m_shaft = YOLO(str(WEIGHTS / "yolo_ultralytics/stick_shaft_seg_v1.pt"))
-        m_blade = YOLO(str(WEIGHTS / "yolo_ultralytics/stick_det_v3.pt"))
+        m_shaft = YOLO(str(shaft_w))
+        m_blade = YOLO(str(blade_w))
         sticks_by_frame: dict[int, list[dict]] = {}
         # Scale factor between current video (fw, fh) and cached players space
         c_w = 1280.0 if (cache_ready and len(pl_df) and float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
@@ -1186,7 +1275,7 @@ def main() -> None:
                     sticks_by_frame[int(fidx)] = items
         sticks_cache.write_text(json.dumps({str(k): v for k, v in sticks_by_frame.items()}))
         print(f"STICKS DETECTED: {sum(len(v) for v in sticks_by_frame.values())} shaft/blade dets across {len(sticks_by_frame)} frames")
-        # Fresh sticks → blade-occlusion refine (cache path already refined earlier)
+        # Fresh sticks → blade refine + continuous belief, then refresh events
         if len(pk_df) and H_i2f_map:
             pk_before = len(pk_df)
             pk_df = RM.refine_puck_with_blade_occlusion(
@@ -1197,13 +1286,21 @@ def main() -> None:
             )
             if "t" not in pk_df.columns:
                 pk_df["t"] = pk_df["frame"].astype(float) / fps_in
+            pk_df = _apply_continuous_puck_belief(
+                pk_df, pl_df, sticks_by_frame, H_i2f_map,
+                frame_wh=(int(fw), int(fh)), fps=float(fps_in),
+                res_map=res_map,
+            )
             pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
-            if len(pk_df) != pk_before:
+            if len(pk_df) != pk_before or "puck_mode" in pk_df.columns:
                 pk_df.to_csv(cache / "pucks.csv", index=False)
                 if not (args.reuse_cache and (cache / "events.csv").exists() and (cache / "events.csv").stat().st_size > 40):
                     if len(pl_df) and len(pk_df):
                         events_df = EV.detect_events(pl_df, pk_df)
                         events_df.to_csv(cache / "events.csv", index=False)
+    elif not sticks_by_frame:
+        missing = shaft_w.name if not shaft_w.exists() else blade_w.name
+        print(f"STICKS SKIPPED: missing {missing}", flush=True)
 
     # Temporal stick smoothing: bridge 1-2 frame shaft/blade dropouts using attached player (dx, dy) motion
     if sticks_by_frame and len(pl_df):
@@ -1282,8 +1379,8 @@ def main() -> None:
     n_cal = sum(1 for f in f_indices if H_i2f_map.get(f) is not None)
     print(f"CALIBRATED: {n_cal}/{N} ({100 * n_cal / N:.1f}%) | VITERBI PUCK: {pk_df['frame'].nunique()}/{N} ({100 * pk_df['frame'].nunique() / N:.1f}%)")
 
-    # Output resolution (default 4K 3840x2160): upscale source via Lanczos + render ALL vector overlays natively at 4K!
-    out_w = int(args.out_width) if args.out_width > 0 else fw
+    # Native source size by default. 4K upscale is opt-in and does not add tracking accuracy.
+    out_w = int(args.out_width) if int(args.out_width) > 0 else fw
     out_h = int(round(fh * (out_w / fw)))
     out_h += out_h % 2
     # Match cached coordinate space if re-rendering onto a higher-res 1080p source
@@ -1308,32 +1405,42 @@ def main() -> None:
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     tmp_out = str(Path(args.out).with_suffix(".tmp.mp4"))
-    # Hardware-accelerated H.264 on macOS (Safari-native avc1 High Profile), atomic rename on finish
+    mpix = (out_w * out_h) / 1e6
+    bv = "6M" if mpix < 1.3 else ("10M" if mpix < 2.6 else "22M")
+    # videotoolbox is macOS-only. GitHub-hosted runners encode with libx264.
+    venc = ["-c:v", "h264_videotoolbox"] if sys.platform == "darwin" else ["-c:v", "libx264", "-preset", "veryfast"]
     ff_cmd = [
         "ffmpeg", "-y",
         "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
         "-s", f"{out_w}x{out_h}", "-r", f"{fps_out:.4f}", "-i", "-",
         "-ss", f"{args.start / fps_in:.3f}", "-t", f"{(args.end - args.start) / fps_in:.3f}", "-i", args.video,
         "-map", "0:v:0", "-map", "1:a:0?", "-shortest",
-        "-c:v", "h264_videotoolbox", "-b:v", "22M", "-maxrate", "30M", "-bufsize", "44M",
+        *venc, "-b:v", bv, "-maxrate", bv, "-bufsize", bv,
         "-profile:v", "high", "-pix_fmt", "yuv420p", "-tag:v", "avc1",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp_out,
     ]
     proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     state = RM.RenderState()
+    last_sys = None
     cut_frames = {f_indices[a] for a, _ in shots[1:]}
     empty_pl = pl_4k.iloc[0:0]
+    pl_by = {int(f): g for f, g in pl_4k.groupby("frame")} if len(pl_4k) else {}
+    pk_by = {int(f): g for f, g in pk_4k.groupby("frame")} if len(pk_4k) else {}
 
     for fidx, fr in zip(f_indices, frames_bgr):
         if fidx in cut_frames:
             state = RM.RenderState()
-        fr_out = cv2.resize(fr, (out_w, out_h), interpolation=cv2.INTER_CUBIC) if (out_w != fw) else fr
+            last_sys = None
+        info = sys_by_frame.get(fidx)
+        if info:
+            last_sys = info
+        fr_out = cv2.resize(fr, (out_w, out_h), interpolation=cv2.INTER_LINEAR) if (out_w != fw) else fr
         H_i2f = H_i2f_map.get(fidx)
         if H_i2f is not None:
             H_p2i = S_up @ np.linalg.inv(H_i2f)
-            pf = pl_4k[pl_4k["frame"] == fidx]
-            pkf = pk_4k[pk_4k["frame"] == fidx] if len(pk_4k) else None
+            pf = pl_by.get(int(fidx), empty_pl)
+            pkf = pk_by.get(int(fidx))
             raw_st = sticks_by_frame.get(fidx, [])
             st_out = []
             blade_centers: list[tuple[float, float]] = []
@@ -1358,6 +1465,9 @@ def main() -> None:
                     proj = centered @ v_dir
                     p_a = mu + float(proj.min()) * v_dir
                     p_b = mu + float(proj.max()) * v_dir
+                    # A real shaft is a few feet. A line across the ice is a mask, not a stick.
+                    if math.hypot(float(p_a[0] - p_b[0]), float(p_a[1] - p_b[1])) > 0.18 * out_w:
+                        continue
                     # Orient p_top (hands) -> p_bot (ice/hosel)
                     p_top, p_bot = (p_a, p_b) if p_a[1] < p_b[1] else (p_b, p_a)
                     # Snap shaft hosel to nearest fused blade center within 2.8% frame width
@@ -1379,11 +1489,27 @@ def main() -> None:
                 fr_out, pf, st_out, pkf, H_p2i=H_p2i, residual_ft=res_map.get(fidx),
                 all_players_df=pl_4k, frame_idx=fidx,
                 team_logos=team_logos, team_names=team_names, state=state,
-                events_df=events_df, t_sec=fidx / fps_in, system_info=sys_by_frame.get(fidx),
+                events_df=events_df, t_sec=fidx / fps_in, system_info=info or last_sys,
             )
         else:
-            # Clean raw broadcast on uncalibrated crowd/bench/celebration cuts (zero random detections!)
-            out = fr_out
+            # No rink lines or player tracks when the homography is gone (celebration /
+            # close-up). The play log and minimap stay — they don't need the ice plane.
+            out = fr_out if fr_out is not fr else fr.copy()
+            info = sys_by_frame.get(fidx) or last_sys
+            card = RM._draw_events_overlay(
+                (out.shape[1], out.shape[0]), events_df, fidx / fps_in,
+                team_logos=team_logos, team_names=team_names, state=state,
+            )
+            if card is not None:
+                sprite, (cx, cy) = card
+                RM._blend_rgba(out, sprite, cx, cy)
+            mini = RM._draw_minimap(
+                (out.shape[1], out.shape[0]), empty_pl, None,
+                system_info=info, state=state,
+            )
+            if mini is not None:
+                sprite, (mx, my) = mini
+                RM._blend_rgba(out, sprite, mx, my)
         assert proc.stdin is not None
         proc.stdin.write(out.tobytes())
     assert proc.stdin is not None

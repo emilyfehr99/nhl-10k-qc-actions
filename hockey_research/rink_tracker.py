@@ -17,6 +17,106 @@ import pandas as pd
 from scipy.optimize import linear_sum_assignment
 
 
+def _crease_owner_team_from_skaters(sk_df: pd.DataFrame, gx: float) -> str | None:
+    """Defending team for a crease at gx: skaters deeper toward that goal line own it.
+
+    Goalie pads/masks do not match skater jersey Lab — never use goalie L for HOME/AWAY.
+    """
+    if sk_df is None or not len(sk_df) or "foot_x_ft" not in sk_df.columns:
+        return None
+    end = 1.0 if float(gx) >= 0.0 else -1.0
+    sub = sk_df.dropna(subset=["foot_x_ft"]).copy()
+    if "team" not in sub.columns:
+        return None
+    sub = sub[sub["team"].isin(["HOME", "AWAY"])]
+    # Same-end skaters past the top of the circles (D-corps / net-front band)
+    depth = sub["foot_x_ft"].to_numpy(dtype=np.float64) * end
+    band = sub[(depth >= 48.0) & (depth <= 92.0)]
+    if len(band) < 8:
+        band = sub[depth >= 40.0]
+    if len(band) < 5:
+        return None
+    # Last man, per frame. A siege puts attackers on the goal line, so a pooled
+    # median credits the scoring team with the crease (CHI@FLA: FLA at the net
+    # flipped the CHI goalie to HOME and the play log said CHI Goal). A frame
+    # votes only when one team's deepest skater is clearly (8 ft) past the other.
+    if "frame" in band.columns:
+        votes = {"HOME": 0, "AWAY": 0}
+        y_ok = "foot_y_ft" in band.columns
+        for _, g in band.groupby("frame"):
+            if y_ok:
+                g = g[g["foot_y_ft"].abs() <= 16.0]
+            if not len(g):
+                continue
+            deep: dict[str, float] = {}
+            for tm, subg in g.groupby("team"):
+                if str(tm) not in deep and str(tm) not in ("HOME", "AWAY"):
+                    continue
+                deep[str(tm)] = float(np.max(subg["foot_x_ft"].to_numpy(dtype=np.float64) * end))
+            if len(deep) < 2:
+                continue
+            if abs(deep["HOME"] - deep["AWAY"]) < 8.0:
+                continue
+            votes["HOME" if deep["HOME"] > deep["AWAY"] else "AWAY"] += 1
+        if max(votes.values()) >= 5 and votes["HOME"] != votes["AWAY"]:
+            return "HOME" if votes["HOME"] > votes["AWAY"] else "AWAY"
+    depths: dict[str, list[float]] = {"HOME": [], "AWAY": []}
+    for _, r in band.iterrows():
+        depths[str(r["team"])].append(float(r["foot_x_ft"]) * end)
+    if len(depths["HOME"]) < 3 or len(depths["AWAY"]) < 3:
+        counts = band["team"].value_counts()
+        if len(counts) and int(counts.iloc[0]) >= 5:
+            return str(counts.index[0])
+        return None
+    med_h = float(np.median(depths["HOME"]))
+    med_a = float(np.median(depths["AWAY"]))
+    if abs(med_h - med_a) >= 0.25:
+        return "HOME" if med_h > med_a else "AWAY"
+    deep_h = sum(1 for d in depths["HOME"] if d >= 78.0)
+    deep_a = sum(1 for d in depths["AWAY"] if d >= 78.0)
+    if deep_h != deep_a:
+        return "HOME" if deep_h > deep_a else "AWAY"
+    return "HOME" if med_h >= med_a else "AWAY"
+
+
+def correct_crease_goalie_teams(df: pd.DataFrame) -> pd.DataFrame:
+    """Post-hoc: lock crease goalie HOME/AWAY from skater depth (safe on cached tracks)."""
+    if df is None or not len(df) or "role_cid" not in df.columns:
+        return df
+    out = df.copy()
+    sk = out[out["role_cid"] == 4]
+    gl_mask = (out["role_cid"] == 3) & out["foot_x_ft"].notna() & out["foot_y_ft"].notna()
+    gl = out.loc[gl_mask]
+    if not len(gl):
+        return out
+    # Per track_id median crease position → one team vote
+    tid_col = "track_id" if "track_id" in out.columns else None
+    if tid_col is None:
+        return out
+    assignments: list[tuple[object, float, str]] = []
+    for tid, grp in gl.groupby(tid_col):
+        gx = float(grp["foot_x_ft"].median())
+        gy = float(grp["foot_y_ft"].median())
+        if abs(gx) < 74.0 or abs(gy) > 14.0:
+            continue
+        tm = _crease_owner_team_from_skaters(sk, gx)
+        if tm in ("HOME", "AWAY"):
+            assignments.append((tid, gx, tm))
+            out.loc[(out[tid_col] == tid) & (out["role_cid"] == 3), "team"] = tm
+    # Opposite ends cannot be the same team in 5v5 — flip the weaker (fewer crease frames)
+    if len(assignments) >= 2:
+        left = [a for a in assignments if a[1] < 0]
+        right = [a for a in assignments if a[1] > 0]
+        if left and right and left[0][2] == right[0][2]:
+            # Prefer keeping the end with more goalie frames
+            def _n(tid):
+                return int(((out[tid_col] == tid) & (out["role_cid"] == 3)).sum())
+            weak = left[0] if _n(left[0][0]) <= _n(right[0][0]) else right[0]
+            flip = "AWAY" if weak[2] == "HOME" else "HOME"
+            out.loc[(out[tid_col] == weak[0]) & (out["role_cid"] == 3), "team"] = flip
+    return out
+
+
 def _lab_team_from_centers(
     L: float, a: float, b: float,
     home_c: np.ndarray, away_c: np.ndarray,
@@ -527,6 +627,9 @@ def track_players_rink_space(
         for ti, tr in enumerate(tracks):
             if tr.team == "REF":
                 continue
+            # Crease goalies: pads ≠ jersey Lab — never Lab-relock (see correct_crease_goalie_teams)
+            if int(getattr(tr, "role", 0) or 0) == 3:
+                continue
             g = lab_df[lab_df["track_id"] == ti]
             if len(g) < 3:
                 continue
@@ -641,17 +744,11 @@ def track_players_rink_space(
 
     # First-principles goalie validation:
     # 1) A real goalie stays in/near the goal crease (|x| >= 74 ft, |y| <= 14 ft); reclassify mid-ice crouching skaters as skaters!
-    # 2) Classify crease goalies by comparing their track-median torso Lab L to the two skater team centroids (never invert on net-front battles!)
+    # 2) NEVER assign crease goalie team from goalie torso Lab — pads/masks invert HOME/AWAY vs skaters
+    #    (CHI@FLA: FLA goalie L≈145 → AWAY, flips attack nets → wrong entry/shot/D_TO_D teams).
+    #    Own the crease by skater depth: defending team sits deeper toward that goal line.
     sk_rows = [r for t in all_tracks if t.role == 4 for r in t.history]
-    med_L_home, med_L_away = None, None
-    if sk_rows:
-        sk_df = pd.DataFrame(sk_rows)
-        if "L" in sk_df.columns:
-            h_ls = sk_df.loc[sk_df["team"] == "HOME", "L"].dropna()
-            a_ls = sk_df.loc[sk_df["team"] == "AWAY", "L"].dropna()
-            if len(h_ls) >= 20 and len(a_ls) >= 20:
-                med_L_home = float(h_ls.median())
-                med_L_away = float(a_ls.median())
+    sk_df = pd.DataFrame(sk_rows) if sk_rows else pd.DataFrame()
     for tr in all_tracks:
         if tr.role != 3:
             continue
@@ -662,16 +759,26 @@ def track_players_rink_space(
             for r in tr.history:
                 r["role_cid"] = 4
             continue
-        if med_L_home is not None and med_L_away is not None and abs(med_L_home - med_L_away) >= 20.0:
-            g_ls = [float(r["L"]) for r in tr.history if "L" in r and np.isfinite(r["L"])]
-            if g_ls:
-                g_L = float(np.median(g_ls))
-                # Threshold slightly closer to dark jersey (pads can brighten dark goalies slightly)
-                tr.team = "HOME" if abs(g_L - med_L_home) < abs(g_L - med_L_away) else "AWAY"
-                for r in tr.history:
-                    r["team"] = tr.team
+        tm = _crease_owner_team_from_skaters(sk_df, gx_med)
+        if tm in ("HOME", "AWAY"):
+            tr.team = tm
+            for r in tr.history:
+                r["team"] = tm
+    # Opposite creases must be different teams
+    crease_tr = [
+        t for t in all_tracks
+        if t.role == 3 and abs(float(np.median([r["foot_x_ft"] for r in t.history]))) >= 74.0
+    ]
+    left_g = [t for t in crease_tr if float(np.median([r["foot_x_ft"] for r in t.history])) < 0]
+    right_g = [t for t in crease_tr if float(np.median([r["foot_x_ft"] for r in t.history])) > 0]
+    if left_g and right_g and left_g[0].team == right_g[0].team:
+        weak = left_g[0] if len(left_g[0].history) <= len(right_g[0].history) else right_g[0]
+        weak.team = "AWAY" if weak.team == "HOME" else "HOME"
+        for r in weak.history:
+            r["team"] = weak.team
 
     # Final Lab re-lock after stitch/goalie fixes so merged tracklets keep correct jersey side
+    # (skaters only — nested _relock skips role_cid=3 crease goalies)
     n_flip = _relock_tracklets(all_tracks)
     if n_flip:
         print(f"LAB TEAM RELOCK: flipped {n_flip} tracklets")

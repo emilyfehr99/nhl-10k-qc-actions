@@ -151,3 +151,114 @@ def test_dedup_world_ft_merges_4ft_twins():
     ])
     out = RT._dedup_frame_dets(df, iou_thr=0.9, world_dup_ft=3.8)
     assert len(out) == 1
+
+
+def test_crease_goalie_not_assigned_by_pad_lab():
+    """FLA-style light goalie pads at -89 must stay HOME when HOME D sit deeper."""
+    rows = []
+    # HOME defenders deeper toward -89; AWAY attackers shallower; light-pad goalie Lab like AWAY
+    for f in range(0, 40):
+        rows.append({
+            "frame": f, "t": f / 60.0, "track_id": 99, "team": "AWAY", "role_cid": 3,
+            "foot_x_ft": -86.0, "foot_y_ft": 1.0, "L": 145.0, "a": 130.0, "b_lab": 128.0,
+        })
+        for i, (tm, x) in enumerate([
+            ("HOME", -78.0), ("HOME", -72.0), ("HOME", -68.0),
+            ("AWAY", -55.0), ("AWAY", -48.0), ("AWAY", -42.0),
+        ]):
+            rows.append({
+                "frame": f, "t": f / 60.0, "track_id": 10 + i, "team": tm, "role_cid": 4,
+                "foot_x_ft": x, "foot_y_ft": float(i - 2), "L": 75.0 if tm == "HOME" else 150.0,
+                "a": 150.0 if tm == "HOME" else 130.0, "b_lab": 128.0,
+            })
+    df = pd.DataFrame(rows)
+    out = RT.correct_crease_goalie_teams(df)
+    g = out[(out["track_id"] == 99) & (out["role_cid"] == 3)]
+    assert (g["team"] == "HOME").all()
+    agx = EV._infer_attack_nets(out)
+    assert agx.get("HOME") == 89.0 and agx.get("AWAY") == -89.0
+
+
+def test_crease_siege_does_not_hand_the_net_to_the_attackers():
+    """Attackers living on the goal line must not become the crease owner.
+
+    Structured frames: AWAY is the last man by a wide margin. The later siege
+    puts HOME on the line, a few feet past AWAY — a pooled median would flip
+    the goalie and credit AWAY with the goal.
+    """
+    rows = []
+    f = 0
+    for _ in range(24):
+        rows.append({"frame": f, "t": f / 60, "track_id": 3, "team": "HOME", "role_cid": 3,
+                     "foot_x_ft": -86.0, "foot_y_ft": 0.5, "L": 160.0, "a": 128.0, "b_lab": 128.0})
+        rows.append({"frame": f, "t": f / 60, "track_id": 1, "team": "AWAY", "role_cid": 4,
+                     "foot_x_ft": -80.0, "foot_y_ft": -2.0, "L": 150.0, "a": 128.0, "b_lab": 128.0})
+        rows.append({"frame": f, "t": f / 60, "track_id": 2, "team": "HOME", "role_cid": 4,
+                     "foot_x_ft": -58.0, "foot_y_ft": 4.0, "L": 80.0, "a": 150.0, "b_lab": 128.0})
+        f += 2
+    for _ in range(40):
+        rows.append({"frame": f, "t": f / 60, "track_id": 3, "team": "HOME", "role_cid": 3,
+                     "foot_x_ft": -86.0, "foot_y_ft": 0.5, "L": 160.0, "a": 128.0, "b_lab": 128.0})
+        rows.append({"frame": f, "t": f / 60, "track_id": 2, "team": "HOME", "role_cid": 4,
+                     "foot_x_ft": -84.0, "foot_y_ft": 3.0, "L": 80.0, "a": 150.0, "b_lab": 128.0})
+        rows.append({"frame": f, "t": f / 60, "track_id": 1, "team": "AWAY", "role_cid": 4,
+                     "foot_x_ft": -78.0, "foot_y_ft": -4.0, "L": 150.0, "a": 128.0, "b_lab": 128.0})
+        f += 2
+    df = pd.DataFrame(rows)
+    out = RT.correct_crease_goalie_teams(df)
+    g = out[(out["track_id"] == 3) & (out["role_cid"] == 3)]
+    assert (g["team"] == "AWAY").all()
+    agx = EV._infer_attack_nets(out)
+    assert agx.get("HOME") == -89.0 and agx.get("AWAY") == 89.0
+
+
+def test_playlog_shows_pass_route_and_does_not_truncate_nhl_ids():
+    row = pd.Series({
+        "event": "PASS_COMPLETE", "subtype": "S02->S05", "team": "HOME",
+        "meta": "len=22ft", "t": 1.2, "track_id": 4,
+    })
+    team, title, stat = RM._format_event_editorial(row, team_names={"HOME": "CHI"})
+    assert team == "CHI"
+    assert "S02 → S05" in title
+    assert "22" in stat
+    # Shot-offset track ids collapse; real NHL ids do not.
+    assert RM._clean_tid(1007) == 7
+    assert RM._clean_tid(8476462) == 8476462
+    shot = pd.Series({
+        "event": "SHOT_ATTEMPT", "subtype": "SLOT_SHOT_SOG", "team": "AWAY",
+        "meta": "outcome=SOG,xG=0.082,v=71mph", "t": 4.0, "track_id": 3,
+    })
+    _, stitle, sstat = RM._format_event_editorial(shot, team_names={"AWAY": "FLA"})
+    assert stitle == "Slot Shot"
+    assert sstat.startswith("SOG")
+    assert "xG 0.082" in sstat
+
+
+def test_colliding_primaries_split_away_to_black():
+    h, a = RM.matchup_colors("FLA", "CHI")
+    assert h == RM.NHL_TEAM_COLORS["FLA"]
+    assert a == (17, 24, 39)
+    h2, a2 = RM.matchup_colors("BOS", "TOR")
+    assert a2 == RM.NHL_TEAM_COLORS["TOR"]
+    assert h2 != a2
+
+
+def test_playlog_card_is_a_small_sprite_and_caches():
+    ev = pd.DataFrame([
+        {"t": 0.4, "event": "PASS_COMPLETE", "subtype": "S02->S05", "team": "HOME", "meta": "len=18ft", "track_id": 2},
+        {"t": 1.1, "event": "SHOT_ATTEMPT", "subtype": "SLOT_SHOT_SOG", "team": "HOME", "meta": "xG=0.11,v=68mph", "track_id": 5},
+        {"t": 1.3, "event": "GOAL", "subtype": "", "team": "HOME", "meta": "", "track_id": 5},
+    ])
+    st = RM.RenderState()
+    a = RM._draw_events_overlay((1280, 720), ev, 1.4, team_names={"HOME": "CHI", "AWAY": "FLA"}, state=st)
+    b = RM._draw_events_overlay((1280, 720), ev, 2.0, team_names={"HOME": "CHI", "AWAY": "FLA"}, state=st)
+    assert a is not None and b is not None
+    sprite, origin = a
+    assert sprite.shape[0] < 250 and sprite.shape[1] < 560
+    assert origin[1] > 400
+    assert b[0] is sprite  # same card while the 3s highlight is still hot
+
+
+def test_classify_pass_never_dtd_in_attacking_oz():
+    # Belt: even if in_dz logic regresses, emit path remaps OZ laterals away from D_TO_D
+    assert EV._classify_pass(-76.0, 3.0, -77.0, 18.0, 15.0, attack_gx=-89.0) != "D_TO_D_PASS"
