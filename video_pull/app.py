@@ -1,0 +1,443 @@
+"""API to resolve shared links (e.g. share.google) and download embedded videos."""
+
+import re
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+import httpx
+import yt_dlp
+from bs4 import BeautifulSoup
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+
+app = FastAPI(title="video-pull-api")
+
+DOWNLOAD_DIR = Path(__file__).parent / "downloads"
+DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+
+SKIP_HOSTS = {
+    "google.com", "www.google.com", "share.google", "googletagmanager.com",
+    "gstatic.com", "google-analytics.com", "schema.org", "w3.org",
+}
+
+# short-TTL cache so repeated calls don't refetch the same listing page
+_link_cache: dict[tuple[str, int], tuple[float, tuple[str, str, list[dict]]]] = {}
+_page_cache: dict[str, tuple[float, dict[int, str]]] = {}
+CACHE_TTL = 300
+
+
+def fetch_html(url: str) -> tuple[str, str]:
+    """Fetch a URL, following redirects. Returns (final_url, html)."""
+    try:
+        resp = httpx.get(url, headers=HEADERS, follow_redirects=True, timeout=30)
+        resp.raise_for_status()
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch {url}: {e}")
+    return str(resp.url), resp.text
+
+
+def page_title(html: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    t = soup.title.string if soup.title and soup.title.string else ""
+    return t.strip()
+
+
+def extract_links(html: str, base_url: str, scope=None) -> list[dict]:
+    """Extract outbound content links (video pages) from a listing page.
+
+    If `scope` (a BeautifulSoup tag) is given, only links inside it are
+    considered — used to restrict to the main entries container and avoid
+    sidebar/nav links that repeat on every page.
+    """
+    soup = scope if scope is not None else BeautifulSoup(html, "html.parser")
+    links = []
+    seen = set()
+    for a in soup.find_all("a", href=True):
+        href = urljoin(base_url, a["href"].strip())
+        parsed = urlparse(href)
+        if parsed.scheme not in ("http", "https"):
+            continue
+        host = parsed.netloc.lower()
+        if any(host == h or host.endswith("." + h) for h in SKIP_HOSTS):
+            continue
+        path = parsed.path.lower()
+        if re.search(r"\.(css|js|png|jpe?g|webp|gif|svg|ico|xml|json)(\?|$)", path):
+            continue
+        # skip home/pagination/anchor-only links
+        if path in ("", "/") or (parsed.query.startswith("page") and len(parsed.path) <= 1):
+            continue
+        title = a.get_text(" ", strip=True)[:200]
+        if href in seen:
+            # upgrade an empty title if a later anchor for the same URL has text
+            if title:
+                for l in links:
+                    if l["url"] == href and not l["title"]:
+                        l["title"] = title
+                        break
+            continue
+        seen.add(href)
+        links.append({"url": href, "title": title})
+    return links
+
+
+def extract_embeds(html: str, base_url: str) -> list[str]:
+    """Extract embeddable video URLs (iframes, video/source tags, direct files)."""
+    soup = BeautifulSoup(html, "html.parser")
+    embeds = []
+    for tag in soup.find_all(["iframe", "embed", "video", "source"]):
+        src = tag.get("src") or tag.get("data-src")
+        if not src:
+            continue
+        src = urljoin(base_url, src.strip())
+        if src.startswith(("http://", "https://")) and src not in embeds:
+            embeds.append(src)
+    for m in re.finditer(r'https?://[^\s"\'<>]+\.(?:mp4|m3u8|webm|mov)(?:\?[^\s"\'<>]*)?', html):
+        u = m.group(0)
+        if u not in embeds:
+            embeds.append(u)
+    return embeds
+
+
+def prefer_content_links(links: list[dict]) -> list[dict]:
+    """Prefer deep content-page links over short nav/category slugs."""
+    deep = [
+        l for l in links
+        if len(urlparse(l["url"]).path.rstrip("/").rsplit("/", 1)[-1]) > 30
+    ]
+    return deep or links
+
+
+def extract_pagination(html: str, base_url: str) -> tuple[dict[int, str], str | None]:
+    """Map page numbers to absolute URLs; also return a URL template like '/?page{n}'."""
+    pages = {}
+    template = None
+    for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        m = re.search(r"page(\d+)", a["href"])
+        if m:
+            n = int(m.group(1))
+            pages[n] = urljoin(base_url, a["href"].strip())
+            if template is None:
+                template = re.sub(r"page\d+", "page{n}", a["href"].strip())
+    return pages, template
+
+
+def content_scope(html: str):
+    """Return the main entries container if the page has one, else None."""
+    soup = BeautifulSoup(html, "html.parser")
+    return soup.find(id="allEntries")
+
+
+def filter_links(links: list[dict], q: str | None) -> list[dict]:
+    """Case-insensitive substring match on title + URL slug."""
+    if not q:
+        return links
+    ql = q.lower()
+    return [l for l in links if ql in (l["title"] + " " + l["url"]).lower()]
+
+
+def listing_links(url: str, page: int = 1) -> tuple[str, str, list[dict], dict[int, str]]:
+    """Fetch a listing page and return (final_url, title, content links, pagination).
+
+    `page` selects which paginated listing page to read (1 = first).
+    """
+    key = (url, page)
+    now = time.time()
+    hit = _link_cache.get(key)
+    if hit and now - hit[0] < CACHE_TTL:
+        return hit[1]
+
+    # pagination map + first page come from the listing's first page
+    p_hit = _page_cache.get(url)
+    if p_hit and now - p_hit[0] < CACHE_TTL:
+        pages, template, first = p_hit[1]
+    else:
+        first_url, html0 = fetch_html(url)
+        pages, template = extract_pagination(html0, first_url)
+        first = (first_url, html0)
+        _page_cache[url] = (now, (pages, template, first))
+
+    if page > 1:
+        target = pages.get(page)
+        if target is None and template:
+            target = urljoin(first[0], template.format(n=page))
+        if target is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"page {page} not available; listing has pages: {sorted(pages)}",
+            )
+        try:
+            final_url, html = fetch_html(target)
+        except HTTPException:
+            raise HTTPException(status_code=404, detail=f"page {page} not found")
+    else:
+        final_url, html = first
+
+    title = page_title(html)
+    scope = content_scope(html)
+    links = prefer_content_links(extract_links(html, final_url, scope=scope))
+    if not links:
+        links = prefer_content_links(extract_links(html, final_url))
+    result = (final_url, title, links, pages)
+    _link_cache[key] = (now, result)
+    return result
+
+
+def ydl_opts(**extra) -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 30,
+    }
+    opts.update(extra)
+    return opts
+
+
+def probe_video(url: str) -> dict | None:
+    """Run yt-dlp metadata extraction on a URL. Returns None if not a video."""
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts(skip_download=True)) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        return None
+    if not info:
+        return None
+    formats = [
+        {
+            "format_id": f.get("format_id"),
+            "ext": f.get("ext"),
+            "height": f.get("height"),
+            "filesize": f.get("filesize") or f.get("filesize_approx"),
+        }
+        for f in info.get("formats", [])
+        if f.get("vcodec") != "none"
+    ]
+    return {
+        "title": info.get("title"),
+        "duration": info.get("duration"),
+        "webpage_url": info.get("webpage_url"),
+        "id": info.get("id"),
+        "thumbnail": info.get("thumbnail"),
+        "formats": formats,
+    }
+
+
+def find_video_source(page_url: str) -> tuple[str, dict]:
+    """Fetch a page, find its video, return (source_url, yt-dlp info)."""
+    # try the page itself first — yt-dlp's generic extractor handles most embeds
+    info = probe_video(page_url)
+    if info:
+        return page_url, info
+    final_url, html = fetch_html(page_url)
+    for cand in extract_embeds(html, final_url):
+        info = probe_video(cand)
+        if info:
+            return cand, info
+    raise HTTPException(status_code=404, detail="No downloadable video found on page")
+
+
+def resolve_target(url: str, index: int = 0, page: int = 1, q: str | None = None) -> tuple[str, str, dict]:
+    """Resolve any supported URL to (page_url, video_source, info).
+
+    Order matters: a direct video/embed URL must win over listing detection,
+    otherwise pages that merely contain links (e.g. related-video sidebars)
+    would be misrouted.
+    """
+    # 1) direct video / embed / media URL
+    info = probe_video(url)
+    if info:
+        return url, url, info
+
+    # 2) listing / share page -> pick a link -> find its video
+    final_url, _, all_links, _pages = listing_links(url, page)
+    links = filter_links(all_links, q)
+    if q and not links:
+        raise HTTPException(status_code=404, detail=f"no links match q={q!r} on page {page}")
+    if links:
+        if index < 0 or index >= len(links):
+            raise HTTPException(
+                status_code=400,
+                detail=f"index {index} out of range; {len(links)} links match",
+            )
+        page_url = links[index]["url"]
+    else:
+        page_url = final_url
+    source, info = find_video_source(page_url)
+    return page_url, source, info
+
+
+def fmt_selector(quality: str) -> str:
+    if quality == "best":
+        return "bestvideo*+bestaudio/best[ext=mp4]/best"
+    if quality.isdigit():
+        h = int(quality)
+        return f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+    return "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+
+
+def download_video(video_url: str, out_dir: Path, quality: str) -> Path:
+    outtmpl = str(out_dir / "%(title).80s-%(id)s.%(ext)s")
+    opts = ydl_opts(
+        format=fmt_selector(quality),
+        outtmpl=outtmpl,
+        merge_output_format="mp4",
+        concurrent_fragment_downloads=10,
+        ffmpeg_location="ffmpeg",
+    )
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(video_url, download=True)
+    if not info:
+        raise HTTPException(status_code=500, detail="yt-dlp returned no info")
+    downloads = info.get("requested_downloads") or []
+    if downloads and downloads[0].get("filepath"):
+        return Path(downloads[0]["filepath"])
+    # fallback: newest media file in out_dir
+    media = sorted(
+        (p for p in out_dir.iterdir() if p.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if media:
+        return media[0]
+    raise HTTPException(status_code=500, detail="Downloaded file not found")
+
+
+def select_media(video_url: str, quality: str) -> tuple[str, dict]:
+    """Pick a direct media URL for ffmpeg clipping: prefer HLS, height <= quality."""
+    opts = ydl_opts(skip_download=True)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(video_url, download=False)
+    if not info:
+        raise HTTPException(status_code=404, detail="No video info")
+    formats = [f for f in (info.get("formats") or []) if f.get("url")]
+    if not formats:
+        raise HTTPException(status_code=404, detail="No direct media URL for clips")
+    limit = int(quality) if quality.isdigit() else 10**9
+    cands = [f for f in formats if (f.get("height") or 0) <= limit] or formats
+    cands.sort(
+        key=lambda f: (
+            0 if f.get("protocol") == "m3u8_native" else 1,
+            -(f.get("height") or 0),
+            -(f.get("tbr") or 0),
+        )
+    )
+    sel = cands[0]
+    return sel["url"], sel.get("http_headers") or {}
+
+
+def cut_clip(media_url: str, headers: dict, start: float, end: float | None, out_path: Path) -> None:
+    """Cut [start, end) seconds via ffmpeg stream copy (keyframe-aligned, fast)."""
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    if start > 0:
+        cmd += ["-ss", str(start)]
+    if hdr:
+        cmd += ["-headers", hdr]
+    cmd += ["-i", media_url]
+    if end is not None:
+        cmd += ["-t", str(end - start)]
+    cmd += ["-c", "copy", str(out_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        raise HTTPException(status_code=500, detail=f"ffmpeg clip failed: {proc.stderr[-500:]}")
+
+
+def media_type_for(path: Path) -> str:
+    return {
+        ".mp4": "video/mp4",
+        ".m4v": "video/mp4",
+        ".mkv": "video/x-matroska",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+    }.get(path.suffix.lower(), "application/octet-stream")
+
+
+def display_name(info: dict, page_url: str) -> tuple[str, str]:
+    title = (info.get("title") or "").strip()
+    if not title or title == ".":
+        title = urlparse(page_url).path.strip("/").rsplit("/", 1)[-1].replace("-", " ")
+    safe = re.sub(r"[^\w\-.]+", "_", title)[:80] or "video"
+    return safe, str(info.get("id") or "video")
+
+
+@app.get("/")
+def root():
+    return {
+        "service": "video-pull-api",
+        "endpoints": {
+            "/links?url=...&page=N&q=...": "list video pages on a listing/share page (paginated, filterable)",
+            "/probe?url=...&index=N&page=N&q=...": "video metadata, no download",
+            "/download?url=...&index=N&page=N&q=...&quality=720&start=S&end=E": "download full video or clip [start,end)s",
+        },
+    }
+
+
+@app.get("/links")
+def links(
+    url: str = Query(..., description="share.google or listing page URL"),
+    page: int = Query(1, ge=1, description="listing page number (1 = latest)"),
+    q: str | None = Query(None, description="case-insensitive text filter on title/URL"),
+):
+    final_url, title, items, pages = listing_links(url, page)
+    matched = filter_links(items, q)
+    return {
+        "source": final_url,
+        "title": title,
+        "page": page,
+        "pages_available": sorted(pages) if pages else [],
+        "count": len(matched),
+        "links": matched,
+    }
+
+
+@app.get("/probe")
+def probe(
+    url: str = Query(..., description="video page, embed, media URL, or listing page"),
+    index: int = Query(0, description="which link to pick when url is a listing page"),
+    page: int = Query(1, ge=1, description="listing page number"),
+    q: str | None = Query(None, description="case-insensitive text filter on title/URL"),
+):
+    page_url, source, info = resolve_target(url, index, page, q)
+    return {"page_url": page_url, "video_source": source, **info}
+
+
+@app.get("/download")
+def download(
+    url: str = Query(..., description="share/listing URL, video page, embed, or media URL"),
+    index: int = Query(0, description="which link to pick when url is a listing page"),
+    page: int = Query(1, ge=1, description="listing page number (higher = older games)"),
+    q: str | None = Query(None, description="case-insensitive text filter, e.g. q=maple+leafs"),
+    quality: str = Query("720", description="max height (e.g. 480, 720) or 'best'"),
+    start: float | None = Query(None, ge=0, description="clip start seconds (optional)"),
+    end: float | None = Query(None, description="clip end seconds (optional; omit for EOF)"),
+):
+    page_url, source, info = resolve_target(url, index, page, q)
+    safe, vid_id = display_name(info, page_url)
+    out_dir = DOWNLOAD_DIR / safe
+    out_dir.mkdir(exist_ok=True)
+
+    if start is not None or end is not None:
+        s = start or 0.0
+        e = end
+        if e is not None and e <= s:
+            raise HTTPException(status_code=400, detail="end must be greater than start")
+        media_url, headers = select_media(source, quality)
+        name = f"{safe}-{vid_id}-clip-{int(s)}-{int(e) if e is not None else 'eof'}.mp4"
+        out_path = out_dir / name
+        cut_clip(media_url, headers, s, e, out_path)
+        return FileResponse(out_path, filename=name, media_type="video/mp4")
+
+    path = download_video(source, out_dir, quality)
+    final = out_dir / f"{safe}-{vid_id}{path.suffix}"
+    if path != final:
+        path.rename(final)
+        path = final
+    return FileResponse(path, filename=path.name, media_type=media_type_for(path))
