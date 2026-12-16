@@ -42,5 +42,7 @@ def test_render_command_is_the_full_highlight_at_working_width():
     assert "--end" in cmd and cmd[cmd.index("--end") + 1] == "2500"
     assert cmd[cmd.index("--work-width") + 1] == "960"
     assert "--fast" in cmd and "--reuse-cache" in cmd
+    assert cmd[cmd.index("--stride") + 1] == "2"
+    assert cmd[cmd.index("--batch-size") + 1] == "2"
     assert cmd[cmd.index("--home") + 1] == "PIT"
     assert "--skip-render" not in cmd

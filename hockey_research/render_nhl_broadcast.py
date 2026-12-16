@@ -87,6 +87,24 @@ def _apply_continuous_puck_belief(
     return out
 
 
+def _infer_model(path: str | Path, imgsz: int):
+    """OpenVINO on Linux CPU. Measured faster than PyTorch for these YOLO weights."""
+    path = Path(path)
+    if sys.platform != "linux" or torch.cuda.is_available() or not path.is_file():
+        return YOLO(str(path))
+    ov_dir = path.with_name(path.stem + "_openvino_model")
+    try:
+        if not any(ov_dir.glob("*.xml")):
+            print(f"OPENVINO EXPORT {path.name} imgsz={imgsz}", flush=True)
+            YOLO(str(path)).export(format="openvino", imgsz=int(imgsz), dynamic=False)
+        if any(ov_dir.glob("*.xml")):
+            print(f"OPENVINO {path.name}", flush=True)
+            return YOLO(str(ov_dir))
+    except Exception as e:
+        print(f"OPENVINO FALLBACK {path.name}: {e}", flush=True)
+    return YOLO(str(path))
+
+
 def _resolve_puck_det_weights() -> tuple[Path, int]:
     """Colab specialist puck weights: prefer v2 (@1280) when present, else shipped v1 (@960)."""
     v2 = WEIGHTS / "yolo_ultralytics/puck_det_v2.pt"
@@ -397,21 +415,24 @@ def main() -> None:
         pk_path, pk_imgsz = _resolve_puck_det_weights()
         pk_w = str(pk_path)
         pb_w = WEIGHTS / "trained_kaggle/puck_blade_temporal_v1.pt"
+        det_imgsz = 640 if args.fast else 960
+        if args.fast:
+            # 480p source: 960-wide puck inference was 309 ms/frame vs 147 ms at 640.
+            pk_imgsz = min(pk_imgsz, 640)
+        seg_every = 6 if args.fast else 4
+        rf_every = 8 if args.fast else 4
 
         cvfh_sp = RINK.make_cvfh_processor(seg_w)
-        det_m = YOLO(det_w)
+        det_m = _infer_model(det_w, det_imgsz)
         coco_m = None if args.fast else YOLO(coco_w)
-        pk_m = YOLO(pk_w)
-        pb_m = YOLO(str(pb_w)) if pb_w.exists() else None
+        pk_m = _infer_model(pk_w, pk_imgsz)
+        pb_m = _infer_model(pb_w, 640 if args.fast else 1280) if pb_w.exists() else None
         print(
             f"PUCK_MODELS: specialist={pk_path.name}@imgsz{pk_imgsz} "
             f"+ HockeyAI(class=puck) + blade_temporal={'on' if pb_m is not None else 'off'}"
         )
-        det_imgsz = 640 if args.fast else 960
-        seg_every = 6 if args.fast else 4
-        rf_every = 8 if args.fast else 4
         if args.fast:
-            print(f"FAST MODE: no COCO, det_imgsz={det_imgsz}, seg_every={seg_every}, rf_every={rf_every}")
+            print(f"FAST MODE: no COCO, det_imgsz={det_imgsz}, puck_imgsz={pk_imgsz}, seg_every={seg_every}, rf_every={rf_every}")
 
         cuts = [0]
         hists = clip.hists

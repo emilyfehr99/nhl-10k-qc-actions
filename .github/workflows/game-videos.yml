@@ -117,7 +117,7 @@ jobs:
         run: |
           pip install -U pip
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests 'openvino>=2025.2.0'
           pip install -r video_pull/requirements.txt
       - name: Fetch weights from GitHub Release
         env:

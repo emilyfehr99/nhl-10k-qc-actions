@@ -77,6 +77,16 @@ def test_segment_length_grows_so_the_slate_fits():
     assert sum(__import__("math").ceil(d / seg) for d in durations) <= 256
 
 
+def test_full_game_detects_every_fourth_frame_one_at_a_time():
+    from hockey_research.overlay_goals import render_command
+    cmd = render_command(
+        video=Path("v.mp4"), nframes=100, home="PIT", away="TBL",
+        cache=Path("c"), out=Path("o.mp4"), stride=4, batch_size=1,
+    )
+    assert cmd[cmd.index("--stride") + 1] == "4"
+    assert cmd[cmd.index("--batch-size") + 1] == "1"
+
+
 def test_clip_frames_keep_grays_and_redecode_color():
     import cv2
     import numpy as np

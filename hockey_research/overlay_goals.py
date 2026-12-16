@@ -123,6 +123,7 @@ def render_command(
     out: Path,
     work_width: int = 960,
     stride: int = 2,
+    batch_size: int = 2,
     reuse: bool = False,
 ) -> list[str]:
     cmd = [
@@ -131,7 +132,7 @@ def render_command(
         "--start", "0",
         "--end", str(max(1, int(nframes))),
         "--stride", str(stride),
-        "--batch-size", "2",
+        "--batch-size", str(batch_size),
         "--fast",
         "--work-width", str(work_width),
         "--home", home,

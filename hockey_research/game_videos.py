@@ -417,6 +417,8 @@ def render_job(
         cache=cache,
         out=out,
         reuse=cache_ready(cache),
+        stride=4,
+        batch_size=1,
     )
     cmd.append("--skip-sticks")
     env = dict(os.environ)
