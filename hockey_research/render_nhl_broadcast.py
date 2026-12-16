@@ -244,6 +244,70 @@ def smooth_systems(sys_rows: list[dict], window: int = 15) -> dict[int, dict]:
     return out
 
 
+class _ClipFrames:
+    """Stride-sampled clip. Grays stay in memory. Color frames are decoded again per pass and dropped."""
+
+    def __init__(self, path: str, start: int, end: int, stride: int, fw: int, fh: int):
+        self.path = str(path)
+        self.start = int(start)
+        self.end = int(end)
+        self.stride = max(1, int(stride))
+        self.fw = int(fw)
+        self.fh = int(fh)
+        self.f_indices: list[int] = []
+        self.grays: list[np.ndarray] = []
+        self.hists: list[np.ndarray] = []
+        for _fidx, fr in self._decode():
+            self.f_indices.append(_fidx)
+            self.grays.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
+            hs = cv2.cvtColor(cv2.resize(fr, (160, 90)), cv2.COLOR_BGR2HSV)
+            hist = cv2.calcHist([hs], [0, 1], None, [16, 16], [0, 180, 0, 256])
+            cv2.normalize(hist, hist)
+            self.hists.append(hist)
+
+    def _fit(self, fr: np.ndarray) -> np.ndarray:
+        if fr.shape[1] != self.fw or fr.shape[0] != self.fh:
+            return cv2.resize(fr, (self.fw, self.fh), interpolation=cv2.INTER_AREA)
+        return fr
+
+    def _decode(self):
+        cap = cv2.VideoCapture(self.path)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, self.start)
+        for fidx in range(self.start, self.end):
+            if (fidx - self.start) % self.stride == 0:
+                ok, fr = cap.read()
+                if not ok:
+                    break
+                yield fidx, self._fit(fr)
+            elif not cap.grab():
+                break
+        cap.release()
+
+    def color_frames(self):
+        for k, (fidx, fr) in enumerate(self._decode()):
+            if k >= len(self.f_indices):
+                break
+            yield k, fidx, fr
+
+    def batches(self, bs: int):
+        buf = []
+        for _k, _fidx, fr in self.color_frames():
+            buf.append(fr)
+            if len(buf) >= bs:
+                yield buf
+                buf = []
+        if buf:
+            yield buf
+
+    def frames_at(self, ks):
+        want = {int(k) for k in ks}
+        if not want:
+            return
+        for k, _fidx, fr in self.color_frames():
+            if k in want:
+                yield k, fr
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", default="/tmp/nhl_goal_233.mp4")
@@ -271,7 +335,10 @@ def main() -> None:
         action="store_true",
         help="Speed path: skip COCO person fill, thinner RF/seg cadence, smaller det imgsz (≈2–3× detect)",
     )
+    ap.add_argument("--skip-sticks", action="store_true", help="Skip shaft/blade YOLO. Players, puck, and the play log still run.")
     args = ap.parse_args()
+    if not torch.cuda.is_available():
+        cv2.setNumThreads(1)
 
     cache = Path(args.cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
@@ -298,23 +365,12 @@ def main() -> None:
     if (fw, fh) != (src_w, src_h):
         print(f"WORK SIZE: {src_w}x{src_h} → {fw}x{fh}", flush=True)
 
-    frames_bgr, f_indices, grays = [], [], []
-    cap.set(cv2.CAP_PROP_POS_FRAMES, args.start)
-    for fidx in range(args.start, args.end):
-        if (fidx - args.start) % args.stride == 0:
-            ok, fr = cap.read()
-            if not ok:
-                break
-            if fr.shape[1] != fw or fr.shape[0] != fh:
-                fr = cv2.resize(fr, (fw, fh), interpolation=cv2.INTER_AREA)
-            frames_bgr.append(fr)
-            f_indices.append(fidx)
-            grays.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
-        else:
-            if not cap.grab():
-                break
     cap.release()
-    N = len(frames_bgr)
+    clip = _ClipFrames(args.video, args.start, args.end, args.stride, fw, fh)
+    f_indices = clip.f_indices
+    grays = clip.grays
+    N = len(f_indices)
+    print(f"FRAMES {N}  gray-resident, color decoded per pass", flush=True)
 
     cache_ready = (
         args.reuse_cache
@@ -358,17 +414,12 @@ def main() -> None:
             print(f"FAST MODE: no COCO, det_imgsz={det_imgsz}, seg_every={seg_every}, rf_every={rf_every}")
 
         cuts = [0]
-        hists = []
-        for k, fr in enumerate(frames_bgr):
-            hs = cv2.cvtColor(cv2.resize(fr, (160, 90)), cv2.COLOR_BGR2HSV)
-            hist = cv2.calcHist([hs], [0, 1], None, [16, 16], [0, 180, 0, 256])
-            cv2.normalize(hist, hist)
-            hists.append(hist)
-            if k > 0:
-                hc = float(cv2.compareHist(hists[k - 1], hist, cv2.HISTCMP_CORREL))
-                mad = float(np.mean(cv2.absdiff(grays[k], grays[k - 1])))
-                if hc < 0.80 or mad > 38.0:
-                    cuts.append(k)
+        hists = clip.hists
+        for k in range(1, N):
+            hc = float(cv2.compareHist(hists[k - 1], hists[k], cv2.HISTCMP_CORREL))
+            mad = float(np.mean(cv2.absdiff(grays[k], grays[k - 1])))
+            if hc < 0.80 or mad > 38.0:
+                cuts.append(k)
         cuts.append(N)
         raw_shots = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
         # Merge <= 2-frame strobe flashes BEFORE PTZ-BA so homography stays continuous across camera flashes!
@@ -391,23 +442,39 @@ def main() -> None:
         next_synthetic_tid = 500
         bs = max(1, int(args.batch_size)) if dev.startswith("cuda") else max(1, min(16 if args.fast else 8, int(args.batch_size)))
 
-        # Batched primary YOLO inference across all N frames (3-5x faster than batch=1 GPU loop)
+        # Color frames are decoded for this pass only, then dropped. Results must not keep orig_img.
         det_results = []
-        for b0 in range(0, N, bs):
-            det_results.extend(
-                det_m.predict(
-                    frames_bgr[b0 : b0 + bs], classes=[3, 4, 5, 6], conf=0.10,
-                    imgsz=det_imgsz, device=dev, verbose=False,
-                )
+        seen = 0
+        for batch in clip.batches(bs):
+            preds = det_m.predict(
+                batch, classes=[3, 4, 5, 6], conf=0.10,
+                imgsz=det_imgsz, device=dev, verbose=False,
             )
+            for r in preds:
+                r.orig_img = None
+            det_results.extend(preds)
+            seen += len(batch)
+            if seen == len(batch) or seen % 200 < bs:
+                print(f"DET {seen}/{N}", flush=True)
 
         pk_eligible_ks: list[int] = []
+        _color = clip.color_frames()
+        _hold = next(_color, None)
+
+        def _take(k: int):
+            nonlocal _hold
+            while _hold is not None and _hold[0] < k:
+                _hold = next(_color, None)
+            if _hold is None or _hold[0] != k:
+                raise RuntimeError(f"missing decoded frame {k}")
+            return _hold[2]
+
         for s_idx, (sa, sb) in enumerate(shots):
             is_short_shot = (sb - sa) < 8
 
             for k in range(sa, sb):
                 fidx = f_indices[k]
-                fr = frames_bgr[k]
+                fr = _take(k)
                 t_sec = fidx / fps_in
 
                 # Direct predict (no 2D ByteTrack overhead — rink_tracker.py handles world-space tracking!)
@@ -493,20 +560,39 @@ def main() -> None:
         # Batched secondary puck models (Colab specialist + puck_blade_temporal)
         # BUGFIX: was loading puck_blade_temporal but querying classes=[0] (stick_blade, not puck!)
         pk_tag = "v2" if "v2" in pk_path.name else "pk"
-        for b0 in range(0, len(pk_eligible_ks), bs):
-            b_ks = pk_eligible_ks[b0 : b0 + bs]
-            b_imgs = [frames_bgr[k] for k in b_ks]
-            b_prs = pk_m.predict(b_imgs, classes=[0], conf=0.12, imgsz=pk_imgsz, device=dev, verbose=False)
-            for k, pr in zip(b_ks, b_prs):
+        pb_imgsz = 640 if args.fast else 1280
+        buf_k: list[int] = []
+        buf_fr: list[np.ndarray] = []
+        pk_seen = 0
+
+        def _flush_puck() -> None:
+            nonlocal buf_k, buf_fr, pk_seen
+            if not buf_k:
+                return
+            b_prs = pk_m.predict(buf_fr, classes=[0], conf=0.12, imgsz=pk_imgsz, device=dev, verbose=False)
+            for k, pr in zip(buf_k, b_prs):
+                pr.orig_img = None
                 if pr.boxes is not None and len(pr.boxes):
                     for box, sc in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy()):
                         raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), pk_tag))
             if pb_m is not None:
-                b_pbs = pb_m.predict(b_imgs, classes=[1], conf=0.05, imgsz=1280, device=dev, verbose=False)
-                for k, pr in zip(b_ks, b_pbs):
+                b_pbs = pb_m.predict(buf_fr, classes=[1], conf=0.05, imgsz=pb_imgsz, device=dev, verbose=False)
+                for k, pr in zip(buf_k, b_pbs):
+                    pr.orig_img = None
                     if pr.boxes is not None and len(pr.boxes):
                         for box, sc in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy()):
                             raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), "pb"))
+            pk_seen += len(buf_k)
+            if pk_seen == len(buf_k) or pk_seen % 200 < bs:
+                print(f"PUCK {pk_seen}/{len(pk_eligible_ks)}", flush=True)
+            buf_k, buf_fr = [], []
+
+        for k, fr in clip.frames_at(pk_eligible_ks):
+            buf_k.append(k)
+            buf_fr.append(fr)
+            if len(buf_k) >= bs:
+                _flush_puck()
+        _flush_puck()
 
         # Track-level skater-only team classification in luminance-weighted Lab space [2.2*L, a, b]
         # Fit strictly on isolated skaters (role_cid == 4, excluding goalies & refs!) from live Shot 0
@@ -563,12 +649,12 @@ def main() -> None:
                 team_m = RFDETRNano(pretrain_weights=str(team_w), resolution=640)
                 rf_ks = [k for k in range(0, N, rf_every) if raw_players_per_k.get(k)]
                 n_rf = 0
-                for k in rf_ks:
+                for k, fr in clip.frames_at(rf_ks):
                     ps = [p for p in raw_players_per_k[k] if p["role_cid"] != 6]
                     if len(ps) < 2:
                         continue
                     boxes = np.array([[p["x1"], p["y1"], p["x2"], p["y2"]] for p in ps], dtype=np.float32)
-                    rgb = cv2.cvtColor(frames_bgr[k], cv2.COLOR_BGR2RGB)
+                    rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
                     rd = team_m.predict(rgb, threshold=0.35)
                     xyxy = getattr(rd, "xyxy", None)
                     if xyxy is None or len(xyxy) == 0:
@@ -957,7 +1043,7 @@ def main() -> None:
         c_w = 1280.0 if (len(pl_df) and float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
         c_h = round(fh * (c_w / fw)) if c_w != float(fw) else float(fh)
         sx_h, sy_h = c_w / fw, c_h / fh  # maps video pixels -> H_i2f space
-        grays_rt = [cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY) for fr in frames_bgr]
+        grays_rt = grays
         puck_dfs_rt = []
         for s_idx, (sa, sb) in enumerate(shots):
             if (sb - sa) < 8:
@@ -981,17 +1067,17 @@ def main() -> None:
                     wn = cv2.warpPerspective(grays_rt[k + 1], H_n2c, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
                     next_diff_m[k] = cv2.absdiff(grays_rt[k], wn)
             cand_rows_rt = []
-            for k in cal_ks:
+            for k, fr in clip.frames_at(cal_ks):
                 fidx = f_indices[k]
                 H_cur = H_i2f_map[fidx]
                 pf_k = pl_df[pl_df["frame"] == fidx]
                 p_boxes_v = [[r.x1 / sx_h, r.y1 / sy_h, r.x2 / sx_h, r.y2 / sy_h] for _, r in pf_k.iterrows()]
-                r_ha = m_ha.predict(frames_bgr[k], imgsz=1280, conf=0.10, classes=[5], device=dev, verbose=False)[0]
-                r_pk = m_pk.predict(frames_bgr[k], imgsz=pk_imgsz, conf=0.12, device=dev, verbose=False)[0]
+                r_ha = m_ha.predict(fr, imgsz=1280, conf=0.10, classes=[5], device=dev, verbose=False)[0]
+                r_pk = m_pk.predict(fr, imgsz=pk_imgsz, conf=0.12, device=dev, verbose=False)[0]
                 model_pairs = [("ha", r_ha), (pk_tag, r_pk)]
                 if m_pb is not None:
                     # Lower conf (0.05) for pb: measured best airborne-shot recall; weak dets rescued by consensus + Viterbi
-                    r_pb = m_pb.predict(frames_bgr[k], imgsz=1280, conf=0.05, classes=[1], device=dev, verbose=False)[0]
+                    r_pb = m_pb.predict(fr, imgsz=1280, conf=0.05, classes=[1], device=dev, verbose=False)[0]
                     model_pairs.append(("pb", r_pb))
                 dets_k = []
                 for tag, rr in model_pairs:
@@ -1213,7 +1299,9 @@ def main() -> None:
     # Run stick shaft/blade detection when not already loaded from cache
     shaft_w = WEIGHTS / "yolo_ultralytics/stick_shaft_seg_v1.pt"
     blade_w = WEIGHTS / "yolo_ultralytics/stick_det_v3.pt"
-    if not sticks_by_frame and shaft_w.exists() and blade_w.exists():
+    if args.skip_sticks:
+        print("STICKS SKIPPED: full-game path", flush=True)
+    elif not sticks_by_frame and shaft_w.exists() and blade_w.exists():
         sticks_cache = cache / "sticks.json"
         dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
         m_shaft = YOLO(str(shaft_w))
@@ -1223,13 +1311,17 @@ def main() -> None:
         c_w = 1280.0 if (cache_ready and len(pl_df) and float(pl_df["x2"].max()) <= 1285.0 and fw > 1285) else float(fw)
         c_h = round(fh * (c_w / fw)) if c_w != float(fw) else float(fh)
         sx_p, sy_p = fw / c_w, fh / c_h
-        cal_pairs = [(fidx, fr) for fidx, fr in zip(f_indices, frames_bgr) if H_i2f_map.get(fidx) is not None]
+        cal_ks = [k for k, fidx in enumerate(f_indices) if H_i2f_map.get(fidx) is not None]
         bs_s = max(1, min(8, int(args.batch_size))) if dev.startswith("cuda") else max(1, min(4, int(args.batch_size)))
-        for b0 in range(0, len(cal_pairs), bs_s):
-            b_pairs = cal_pairs[b0 : b0 + bs_s]
+        stick_imgsz = 640 if args.fast else 1280
+        stick_buf: list[tuple[int, np.ndarray]] = []
+
+        def _flush_sticks(b_pairs: list[tuple[int, np.ndarray]]) -> None:
+            if not b_pairs:
+                return
             b_frs = [fr for _, fr in b_pairs]
-            b_rs = m_shaft.predict(b_frs, imgsz=1280, conf=0.20, device=dev, verbose=False)
-            b_rb = m_blade.predict(b_frs, imgsz=1280, conf=0.20, device=dev, verbose=False)
+            b_rs = m_shaft.predict(b_frs, imgsz=stick_imgsz, conf=0.20, device=dev, verbose=False)
+            b_rb = m_blade.predict(b_frs, imgsz=stick_imgsz, conf=0.20, device=dev, verbose=False)
             for (fidx, _), rs, rb in zip(b_pairs, b_rs, b_rb):
                 H_i2f = H_i2f_map[fidx]
                 pf = pl_df[pl_df["frame"] == fidx]
@@ -1273,6 +1365,13 @@ def main() -> None:
                         })
                 if items:
                     sticks_by_frame[int(fidx)] = items
+
+        for k, fr in clip.frames_at(cal_ks):
+            stick_buf.append((f_indices[k], fr))
+            if len(stick_buf) >= bs_s:
+                _flush_sticks(stick_buf)
+                stick_buf = []
+        _flush_sticks(stick_buf)
         sticks_cache.write_text(json.dumps({str(k): v for k, v in sticks_by_frame.items()}))
         print(f"STICKS DETECTED: {sum(len(v) for v in sticks_by_frame.values())} shaft/blade dets across {len(sticks_by_frame)} frames")
         # Fresh sticks → blade refine + continuous belief, then refresh events
@@ -1428,7 +1527,7 @@ def main() -> None:
     pl_by = {int(f): g for f, g in pl_4k.groupby("frame")} if len(pl_4k) else {}
     pk_by = {int(f): g for f, g in pk_4k.groupby("frame")} if len(pk_4k) else {}
 
-    for fidx, fr in zip(f_indices, frames_bgr):
+    for _k, fidx, fr in clip.color_frames():
         if fidx in cut_frames:
             state = RM.RenderState()
             last_sys = None

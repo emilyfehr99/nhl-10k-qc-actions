@@ -418,6 +418,7 @@ def render_job(
         out=out,
         reuse=cache_ready(cache),
     )
+    cmd.append("--skip-sticks")
     env = dict(os.environ)
     env["HOCKEY_WEIGHTS_DIR"] = str(weights_dir())
     env["PYTHONUNBUFFERED"] = "1"

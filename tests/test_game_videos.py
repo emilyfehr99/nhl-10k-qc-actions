@@ -77,6 +77,23 @@ def test_segment_length_grows_so_the_slate_fits():
     assert sum(__import__("math").ceil(d / seg) for d in durations) <= 256
 
 
+def test_clip_frames_keep_grays_and_redecode_color():
+    import cv2
+    import numpy as np
+    from hockey_research.render_nhl_broadcast import _ClipFrames
+
+    path = Path("/tmp/nhl_clip_frames_test.mp4")
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (32, 16))
+    for i in range(8):
+        writer.write(np.full((16, 32, 3), i * 20, np.uint8))
+    writer.release()
+    clip = _ClipFrames(str(path), 0, 8, 2, 32, 16)
+    assert len(clip.grays) == len(clip.hists) >= 3
+    assert clip.grays[0].shape == (16, 32)
+    ks = [k for k, _f, _fr in clip.color_frames()]
+    assert ks == list(range(len(clip.grays)))
+
+
 def test_timeline_joins_part_clips_and_leaves_a_full_game_alone():
     from video_pull.app import timeline_pieces
     assert timeline_pieces([2400, 2400], 2300, 2600) == [(0, 2300.0, 2400.0), (1, 0.0, 200.0)]
