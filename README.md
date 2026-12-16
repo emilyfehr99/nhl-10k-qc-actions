@@ -11,7 +11,7 @@ Actions → **NHL 3-clip play-log QC** → Run workflow
 
 Actions → **NHL goal overlays** → Run workflow. Input is the NHL game id (default `2026020540`, TBL at PIT). One job per goal highlight. Artifact `goal-overlay-<clip id>` is the burned MP4.
 
-Actions → **NHL game videos** → Run workflow. The job starts `video_pull` (the `/download` API) and runs the model on every full-game replay on that listing page. Default is the share link, page 1, 480p, seconds 300–360 (no full-game download). Set `full_game` to pull the whole file. One job per video. Artifact `game-model-p<page>i<index>` is the burned MP4.
+Actions → **NHL game videos** → Run workflow. The job starts `video_pull` and runs the model on every full game on that listing page (480p). A long game is rendered in 10-minute clips, then concatenated into one MP4. Separate period clips on a page are joined first. Artifact `full-game-p<page>i<index>` is the burned game.
 
 ## Outputs
 Artifact `nhl-10k-qc`: `qc_report.json`, `playlog.json`, `overlay.mp4`, stills.

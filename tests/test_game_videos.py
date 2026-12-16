@@ -54,3 +54,30 @@ def test_title_gives_home_and_away():
 def test_job_key_roundtrip():
     assert GV.job_key(1, 20) == "p1i20"
     assert GV.parse_job_key("p1i20") == (1, 20)
+    assert GV.parse_job_key("p1i6s03") == (1, 6)
+
+
+def test_full_game_windows_cover_the_timeline_and_combine():
+    windows = GV.segment_windows(8311, 600)
+    assert windows[0] == (0, 600)
+    assert windows[-1] == (7800, 8311)
+    assert all(b == nxt for (_, b), (nxt, _) in zip(windows, windows[1:]))
+    assert GV.should_combine(len(windows))
+
+
+def test_one_short_video_stays_one_file():
+    assert GV.segment_windows(360, 600) == [(0, 360)]
+    assert not GV.should_combine(1)
+
+
+def test_segment_length_grows_so_the_slate_fits():
+    durations = [8311] * 14
+    seg = GV.choose_segment_seconds(durations, cap=256, target=60)
+    assert seg > 60
+    assert sum(__import__("math").ceil(d / seg) for d in durations) <= 256
+
+
+def test_timeline_joins_part_clips_and_leaves_a_full_game_alone():
+    from video_pull.app import timeline_pieces
+    assert timeline_pieces([2400, 2400], 2300, 2600) == [(0, 2300.0, 2400.0), (1, 0.0, 200.0)]
+    assert timeline_pieces([8311], 0, 600) == [(0, 0.0, 600.0)]

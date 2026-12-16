@@ -22,21 +22,26 @@ on:
         required: true
         default: "480"
         type: string
-      start:
-        description: Clip start seconds. Ignored when full_game is true.
+      segment_seconds:
+        description: Model clip length for a full game. Clips are concatenated after.
         required: true
+        default: "600"
+        type: string
+      full_game:
+        description: Run the whole game. Off uses start/end as one clip.
+        required: true
+        default: true
+        type: boolean
+      start:
+        description: Clip start seconds when full_game is off.
+        required: false
         default: "300"
         type: string
       end:
-        description: Clip end seconds. Ignored when full_game is true.
-        required: true
+        description: Clip end seconds when full_game is off.
+        required: false
         default: "360"
         type: string
-      full_game:
-        description: Pull the full game instead of start/end
-        required: true
-        default: false
-        type: boolean
       q:
         description: Optional title filter
         required: false
@@ -46,9 +51,10 @@ on:
 jobs:
   list:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     outputs:
-      keys: ${{ steps.games.outputs.keys }}
+      segments: ${{ steps.games.outputs.segments }}
+      games: ${{ steps.games.outputs.games }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -62,23 +68,43 @@ jobs:
           PAGE: ${{ inputs.page }}
           INDEX: ${{ inputs.index }}
           Q: ${{ inputs.q }}
+          FULL: ${{ inputs.full_game }}
+          START: ${{ inputs.start }}
+          END: ${{ inputs.end }}
+          SEG: ${{ inputs.segment_seconds }}
         run: |
           set -euo pipefail
-          args=(python -m hockey_research.game_videos --list --url "$VIDEO_PULL_URL" --page "$PAGE")
+          args=(python -m hockey_research.game_videos --plan-out plan.json --url "$VIDEO_PULL_URL" --page "$PAGE" --segment-seconds "$SEG")
           if [ -n "$INDEX" ]; then args+=(--index "$INDEX"); fi
           if [ -n "$Q" ]; then args+=(--q "$Q"); fi
-          keys=$("${args[@]}")
-          echo "ids $keys"
-          echo "keys=$keys" >> "$GITHUB_OUTPUT"
+          if [ "$FULL" = "true" ]; then
+            args+=(--full-game)
+          else
+            args+=(--start "$START" --end "$END")
+          fi
+          "${args[@]}"
+          python - <<'PY'
+          import json, os
+          plan = json.load(open("plan.json"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("segments=" + json.dumps(plan["segments"]) + "\n")
+              f.write("games=" + json.dumps([g["key"] for g in plan["games"]]) + "\n")
+          print(f"games={len(plan['games'])} segments={len(plan['segments'])}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: game-plan
+          path: plan.json
+          retention-days: 14
 
   model:
     needs: list
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
-        key: ${{ fromJson(needs.list.outputs.keys) }}
+        segment: ${{ fromJson(needs.list.outputs.segments) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -110,27 +136,65 @@ jobs:
           test -f yolo_ultralytics/HockeyAI_model_weight.pt
           test -f yolo_ultralytics/cvfh_segmentation.pt
           test -f yolo_ultralytics/puck_det_v1.pt
-      - name: Pull the game video and run the model
+      - name: Pull this stretch of the full game and run the model
         env:
           HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
           PYTHONUNBUFFERED: "1"
           VIDEO_PULL_URL: ${{ inputs.share_url }}
           QUALITY: ${{ inputs.quality }}
-          START: ${{ inputs.start }}
-          END: ${{ inputs.end }}
-          FULL: ${{ inputs.full_game }}
           Q: ${{ inputs.q }}
+          START: ${{ matrix.segment.start }}
+          END: ${{ matrix.segment.end }}
         run: |
           set -euo pipefail
-          args=(python -u -m hockey_research.game_videos --url "$VIDEO_PULL_URL" --only "${{ matrix.key }}" --quality "$QUALITY")
+          args=(python -u -m hockey_research.game_videos --url "$VIDEO_PULL_URL" --only "${{ matrix.segment.key }}" --quality "$QUALITY")
           if [ -n "$Q" ]; then args+=(--q "$Q"); fi
-          if [ "$FULL" != "true" ]; then args+=(--start "$START" --end "$END"); fi
+          if [ "$START" != "-1" ]; then args+=(--start "$START"); fi
+          if [ "$END" != "-1" ]; then args+=(--end "$END"); fi
           "${args[@]}"
-      - name: Upload overlay
+      - name: Upload clip
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: game-model-${{ matrix.key }}
+          name: seg-${{ matrix.segment.key }}
+          path: nhl_10k_qc_overlays/*.mp4
+          if-no-files-found: warn
+          retention-days: 14
+
+  combine:
+    needs: [list, model]
+    if: ${{ always() && needs.list.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJson(needs.list.outputs.games) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Download the plan and this game's clips
+        uses: actions/download-artifact@v4
+        with:
+          pattern: seg-${{ matrix.game }}s*
+          path: parts
+          merge-multiple: true
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: game-plan
+          path: .
+      - name: Concatenate the clips into the full game
+        run: python -m hockey_research.game_videos --combine "${{ matrix.game }}" --plan plan.json --parts-dir parts
+      - name: Upload full game
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-game-${{ matrix.game }}
           path: nhl_10k_qc_overlays/*.mp4
           if-no-files-found: warn
           retention-days: 14

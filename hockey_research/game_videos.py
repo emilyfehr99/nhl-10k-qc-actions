@@ -14,6 +14,7 @@ is not already up, then uses the same query contract as:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ from hockey_research.overlay_goals import cache_ready, render_command, weights_d
 ROOT = Path(__file__).resolve().parents[1]
 SHARE = "https://share.google/y9MTiEiw6P0YHWzkG"
 MAX_JOBS = 256
+TARGET_SEGMENT = 600
 
 # Longest names first so "new york rangers" wins over a shorter prefix scan.
 _TEAMS = {
@@ -78,10 +80,47 @@ def job_key(page: int, index: int) -> str:
 
 
 def parse_job_key(key: str) -> tuple[int, int]:
-    m = re.fullmatch(r"p(\d+)i(\d+)", key.strip())
+    m = re.fullmatch(r"p(\d+)i(\d+)(?:s(\d+))?", key.strip())
     if not m:
         raise ValueError(f"bad job key {key!r}")
     return int(m.group(1)), int(m.group(2))
+
+
+def should_combine(n: int) -> bool:
+    """More than one clip is one game and should be concatenated."""
+    return n > 1
+
+
+def segment_windows(duration: float, segment_s: int) -> list[tuple[int, int]]:
+    """Contiguous [start, end) windows that cover a full game."""
+    d = int(math.ceil(float(duration)))
+    if d <= 0:
+        return []
+    step = max(1, int(segment_s))
+    if d <= step:
+        return [(0, d)]
+    out = []
+    s = 0
+    while s < d:
+        e = min(d, s + step)
+        out.append((s, e))
+        s = e
+    return out
+
+
+def choose_segment_seconds(durations: list[float], cap: int = MAX_JOBS, target: int = TARGET_SEGMENT) -> int:
+    """Length of each model clip. Grows so the full slate still fits in one Actions matrix."""
+    clean = [float(d) for d in durations if d and d > 0]
+    if not clean:
+        return target
+    seg = max(60, int(target))
+
+    def count(step: int) -> int:
+        return sum(max(1, math.ceil(d / step)) for d in clean)
+
+    while count(seg) > cap and seg < 3600:
+        seg += 300
+    return seg
 
 
 def _num(value: float) -> str:
@@ -198,6 +237,131 @@ def fetch_jobs(share_url: str, page: str, q: str | None) -> list[dict]:
     return jobs
 
 
+def probe(share_url: str, index: int, page: int, q: str | None) -> dict:
+    params = {"url": share_url, "index": str(int(index)), "page": str(int(page))}
+    if q:
+        params["q"] = q
+    return _get_json(f"{api_base()}/probe?{urllib.parse.urlencode(params)}")
+
+
+def build_plan(
+    share_url: str,
+    page: str,
+    index: int | None,
+    q: str | None,
+    full: bool,
+    start: float | None,
+    end: float | None,
+    segment_s: int,
+) -> dict:
+    """One entry per model clip, plus the game keys those clips combine back into."""
+    jobs = fetch_jobs(share_url, page, q)
+    if index is not None:
+        jobs = [j for j in jobs if j["index"] == int(index)]
+    if not jobs:
+        return {"segment_seconds": segment_s, "segments": [], "games": []}
+    for j in jobs:
+        meta = probe(share_url, j["index"], j["page"], q)
+        j["duration"] = float(meta.get("duration") or 0)
+        j["parts"] = len(meta.get("parts") or []) or 1
+        print(
+            f"{j['key']} {j['duration']:.0f}s parts={j['parts']} {j['title']}",
+            file=sys.stderr,
+            flush=True,
+        )
+    seg_s = choose_segment_seconds([j["duration"] for j in jobs], target=segment_s) if full else segment_s
+    if full and seg_s != segment_s:
+        print(f"segment {segment_s}s -> {seg_s}s to stay within {MAX_JOBS} jobs", file=sys.stderr)
+    segments = []
+    games = []
+    for j in jobs:
+        home, away = teams_from_title(j["title"])
+        if full and j["duration"] > 0:
+            windows = segment_windows(j["duration"], seg_s)
+        elif start is not None or end is not None:
+            windows = [(start, end)]
+        elif j["duration"] > 0:
+            windows = segment_windows(j["duration"], seg_s)
+        else:
+            windows = [(None, None)]
+        keys = []
+        for n, (a, b) in enumerate(windows):
+            sk = f"{j['key']}s{n:02d}"
+            segments.append({
+                "key": sk,
+                "start": -1 if a is None else int(a),
+                "end": -1 if b is None else int(b),
+            })
+            keys.append(sk)
+        games.append({
+            "key": j["key"],
+            "segments": keys,
+            "title": j["title"],
+            "parts": j["parts"],
+            "home": home,
+            "away": away,
+        })
+    if len(segments) > MAX_JOBS:
+        print(f"{len(segments)} segments; keeping {MAX_JOBS}", file=sys.stderr)
+        segments = segments[:MAX_JOBS]
+        keep = {s["key"] for s in segments}
+        for g in games:
+            g["segments"] = [k for k in g["segments"] if k in keep]
+        games = [g for g in games if g["segments"]]
+    return {"segment_seconds": seg_s, "segments": segments, "games": games}
+
+
+def concat_outputs(paths: list[Path], dest: Path) -> None:
+    """Copy a single full-game file. Concatenate when the game was rendered as clips."""
+    if not paths:
+        raise SystemExit("no clips to combine")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not should_combine(len(paths)):
+        shutil.copy(paths[0], dest)
+        return
+    lst = dest.with_suffix(".concat.txt")
+    lines = []
+    for p in paths:
+        escaped = str(p.resolve()).replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    lst.write_text("\n".join(lines) + "\n")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(dest)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        if dest.exists():
+            dest.unlink()
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
+            "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-pix_fmt", "yuv420p", str(dest),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+            raise SystemExit(f"ffmpeg concat failed: {proc.stderr[-400:]}")
+
+
+def combine_game(plan: dict, game_key: str, parts_dir: Path, out_dir: Path) -> Path:
+    game = next((g for g in plan.get("games") or [] if g["key"] == game_key), None)
+    if game is None:
+        raise SystemExit(f"{game_key} is not in the plan")
+    files = [p for p in parts_dir.rglob("*.mp4") if "concat" not in p.name]
+    ordered = []
+    for key in game["segments"]:
+        hits = [p for p in files if p.name.startswith(key + "_")]
+        if not hits:
+            raise SystemExit(f"missing segment {key}")
+        ordered.append(hits[0])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    away = game.get("away") or "AWAY"
+    home = game.get("home") or "HOME"
+    dest = out_dir / f"{game_key}_{away}_at_{home}_full_overlay.mp4"
+    concat_outputs(ordered, dest)
+    if should_combine(len(ordered)):
+        print(f"combined {len(ordered)} clips -> {dest.name}", file=sys.stderr, flush=True)
+    else:
+        print(f"full game is one file -> {dest.name}", file=sys.stderr, flush=True)
+    return dest
+
+
 def _download(params: dict[str, str], dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = f"{api_base()}/download?{urllib.parse.urlencode(params)}"
@@ -272,32 +436,46 @@ def main() -> None:
     ap.add_argument("--index", type=int, default=None, help="one video on --page (with --list)")
     ap.add_argument("--only", default="", help="render this job key, e.g. p1i20")
     ap.add_argument("--list", action="store_true", help="print job keys as JSON and exit")
+    ap.add_argument("--plan-out", default="", help="write the full-game segment plan JSON here")
+    ap.add_argument("--full-game", action="store_true")
+    ap.add_argument("--segment-seconds", type=int, default=TARGET_SEGMENT)
+    ap.add_argument("--combine", default="", help="concat this game's rendered clips")
+    ap.add_argument("--plan", default="", help="plan.json from --plan-out")
+    ap.add_argument("--parts-dir", default="")
     ap.add_argument("--quality", default="480")
     ap.add_argument("--start", type=float, default=None)
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--q", default=None)
     args = ap.parse_args()
     q = args.q or None
-    if args.list:
-        jobs = fetch_jobs(args.url, args.page, q)
-        if args.index is not None:
-            jobs = [j for j in jobs if j["index"] == args.index]
-        if len(jobs) > MAX_JOBS:
-            print(
-                f"listing has {len(jobs)} videos; Actions runs the first {MAX_JOBS}",
-                file=sys.stderr,
-            )
-            jobs = jobs[:MAX_JOBS]
-        if not jobs:
+    if args.combine:
+        plan = json.loads(Path(args.plan).read_text())
+        combine_game(plan, args.combine, Path(args.parts_dir), ROOT / "nhl_10k_qc_overlays")
+        return
+    if args.plan_out or args.list:
+        plan = build_plan(
+            args.url, args.page, args.index, q, args.full_game,
+            args.start, args.end, args.segment_seconds,
+        )
+        if not plan["segments"]:
             print(f"no game videos for page {args.page}", file=sys.stderr)
             raise SystemExit(1)
-        json.dump([j["key"] for j in jobs], sys.stdout)
-        sys.stdout.write("\n")
+        if args.plan_out:
+            Path(args.plan_out).write_text(json.dumps(plan))
+            print(
+                f"plan games={len(plan['games'])} segments={len(plan['segments'])} "
+                f"segment_s={plan['segment_seconds']}",
+                file=sys.stderr,
+                flush=True,
+            )
+        if args.list or not args.plan_out:
+            json.dump([s["key"] for s in plan["segments"]], sys.stdout)
+            sys.stdout.write("\n")
         return
     key = args.only
     if not key:
         if args.index is None:
-            raise SystemExit("pass --only p1iN or --list")
+            raise SystemExit("pass --only p1iNsMM, --plan-out, or --combine")
         key = job_key(int(args.page if args.page != "all" else 1), args.index)
     render_job(args.url, key, args.quality, args.start, args.end, q)
 

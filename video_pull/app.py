@@ -1,6 +1,7 @@
 """API to resolve shared links (e.g. share.google) and download embedded videos."""
 
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -11,6 +12,13 @@ import yt_dlp
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
+
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+
+    IMPERSONATE = ImpersonateTarget("chrome")
+except Exception:
+    IMPERSONATE = None
 
 app = FastAPI(title="video-pull-api")
 
@@ -103,6 +111,16 @@ def extract_embeds(html: str, base_url: str) -> list[str]:
         u = m.group(0)
         if u not in embeds:
             embeds.append(u)
+    # "server" buttons: anchors pointing at video-host player pages
+    host_re = re.compile(
+        r"(dailymotion\.com|ok\.ru|rutube\.ru|vk\.com/video|streamable\.com|"
+        r"dood|filemoon|voe\.|mixdrop|streamtape|player\.html\?video=)",
+        re.I,
+    )
+    for a in soup.find_all("a", href=True):
+        href = urljoin(base_url, a["href"].strip())
+        if href.startswith(("http://", "https://")) and host_re.search(href) and href not in embeds:
+            embeds.append(href)
     return embeds
 
 
@@ -197,6 +215,8 @@ def ydl_opts(**extra) -> dict:
         "noplaylist": True,
         "socket_timeout": 30,
     }
+    if IMPERSONATE is not None:
+        opts["impersonate"] = IMPERSONATE
     opts.update(extra)
     return opts
 
@@ -360,6 +380,112 @@ def media_type_for(path: Path) -> str:
     }.get(path.suffix.lower(), "application/octet-stream")
 
 
+def timeline_pieces(durations: list[float], start: float, end: float | None) -> list[tuple[int, float, float]]:
+    """Map [start, end) onto concatenated parts. Each item is (index, local_start, local_end)."""
+    out = []
+    cursor = 0.0
+    start = float(start)
+    for i, dur in enumerate(durations):
+        dur = float(dur or 0)
+        a, b = cursor, cursor + dur
+        hi = b if end is None else float(end)
+        if dur > 0 and b > start and a < hi:
+            local_s = max(0.0, start - a)
+            local_e = min(dur, hi - a)
+            if local_e > local_s + 0.05:
+                out.append((i, local_s, local_e))
+        cursor = b
+    return out
+
+
+def concat_media(paths: list[Path], dest: Path) -> None:
+    """Join clips in order. One clip is copied. Several are concatenated."""
+    if not paths:
+        raise HTTPException(status_code=500, detail="no clips to combine")
+    if len(paths) == 1:
+        if paths[0].resolve() != dest.resolve():
+            shutil.copy(paths[0], dest)
+        return
+    lst = dest.with_suffix(".concat.txt")
+    lines = []
+    for p in paths:
+        escaped = str(p.resolve()).replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    lst.write_text("\n".join(lines) + "\n")
+    copy_cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(dest)]
+    proc = subprocess.run(copy_cmd, capture_output=True, text=True, timeout=900)
+    if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+        if dest.exists():
+            dest.unlink()
+        enc_cmd = [
+            "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
+            "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-pix_fmt", "yuv420p", str(dest),
+        ]
+        proc = subprocess.run(enc_cmd, capture_output=True, text=True, timeout=1800)
+        if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
+            raise HTTPException(status_code=500, detail=f"ffmpeg concat failed: {proc.stderr[-500:]}")
+
+
+def sibling_parts(page_url: str, source: str, info: dict) -> list[dict]:
+    """Clips that form one game, in play order.
+
+    A single video of about 70 minutes or more is already the full game.
+    Shorter pieces (periods, parts) are combined.
+    """
+    primary = {
+        "source": source,
+        "duration": float(info.get("duration") or 0),
+        "id": str(info.get("id") or ""),
+        "title": info.get("title") or "",
+    }
+    if primary["duration"] >= 70 * 60:
+        return [primary]
+    entries = []
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts(skip_download=True, noplaylist=False)) as ydl:
+            raw = ydl.extract_info(page_url, download=False)
+        for e in (raw or {}).get("entries") or []:
+            if not e:
+                continue
+            src = e.get("webpage_url") or e.get("url")
+            if not src:
+                continue
+            entries.append({
+                "source": src,
+                "duration": float(e.get("duration") or 0),
+                "id": str(e.get("id") or ""),
+                "title": e.get("title") or "",
+            })
+    except Exception:
+        entries = []
+    if len(entries) > 1:
+        return entries
+    try:
+        final_url, html = fetch_html(page_url)
+    except HTTPException:
+        return [primary]
+    seen = {primary["id"]} if primary["id"] else set()
+    parts = [primary] if primary["duration"] > 0 else []
+    for cand in extract_embeds(html, final_url):
+        if cand.rstrip("/") == str(source).rstrip("/"):
+            continue
+        got = probe_video(cand)
+        if not got or not got.get("duration"):
+            continue
+        vid = str(got.get("id") or "")
+        if vid and vid in seen:
+            continue
+        if vid:
+            seen.add(vid)
+        parts.append({
+            "source": cand,
+            "duration": float(got.get("duration") or 0),
+            "id": vid,
+            "title": got.get("title") or "",
+        })
+    return parts or [primary]
+
+
 def display_name(info: dict, page_url: str) -> tuple[str, str]:
     title = (info.get("title") or "").strip()
     if not title or title == ".":
@@ -406,7 +532,15 @@ def probe(
     q: str | None = Query(None, description="case-insensitive text filter on title/URL"),
 ):
     page_url, source, info = resolve_target(url, index, page, q)
-    return {"page_url": page_url, "video_source": source, **info}
+    parts = sibling_parts(page_url, source, info)
+    total = sum(float(p.get("duration") or 0) for p in parts)
+    return {
+        "page_url": page_url,
+        "video_source": source,
+        **info,
+        "duration": total or info.get("duration"),
+        "parts": [{"id": p.get("id"), "duration": p.get("duration"), "title": p.get("title")} for p in parts],
+    }
 
 
 @app.get("/download")
@@ -420,11 +554,20 @@ def download(
     end: float | None = Query(None, description="clip end seconds (optional; omit for EOF)"),
 ):
     page_url, source, info = resolve_target(url, index, page, q)
+    parts = sibling_parts(page_url, source, info)
     safe, vid_id = display_name(info, page_url)
     out_dir = DOWNLOAD_DIR / safe
     out_dir.mkdir(exist_ok=True)
 
-    if start is not None or end is not None:
+    if len(parts) <= 1 and start is None and end is None:
+        path = download_video(source, out_dir, quality)
+        final = out_dir / f"{safe}-{vid_id}{path.suffix}"
+        if path != final:
+            path.rename(final)
+            path = final
+        return FileResponse(path, filename=path.name, media_type=media_type_for(path))
+
+    if len(parts) <= 1:
         s = start or 0.0
         e = end
         if e is not None and e <= s:
@@ -435,9 +578,32 @@ def download(
         cut_clip(media_url, headers, s, e, out_path)
         return FileResponse(out_path, filename=name, media_type="video/mp4")
 
-    path = download_video(source, out_dir, quality)
-    final = out_dir / f"{safe}-{vid_id}{path.suffix}"
-    if path != final:
-        path.rename(final)
-        path = final
-    return FileResponse(path, filename=path.name, media_type=media_type_for(path))
+    s = start or 0.0
+    e = end
+    if e is not None and e <= s:
+        raise HTTPException(status_code=400, detail="end must be greater than start")
+    spans = timeline_pieces([float(p.get("duration") or 0) for p in parts], s, None if end is None and start is None else e)
+    if start is None and end is None:
+        spans = [(i, 0.0, float(p.get("duration") or 0)) for i, p in enumerate(parts)]
+    if not spans:
+        raise HTTPException(status_code=400, detail="clip is outside the video")
+    work = out_dir / "parts"
+    work.mkdir(exist_ok=True)
+    pieces = []
+    for n, (i, local_s, local_e) in enumerate(spans):
+        piece = work / f"part{n}.mp4"
+        if start is None and end is None:
+            got = download_video(parts[i]["source"], work / f"full{n}", quality)
+            if got.resolve() != piece.resolve():
+                shutil.copy(got, piece)
+        else:
+            media_url, headers = select_media(parts[i]["source"], quality)
+            cut_clip(media_url, headers, local_s, local_e, piece)
+        pieces.append(piece)
+    if start is None and end is None:
+        name = f"{safe}-{vid_id}.mp4"
+    else:
+        name = f"{safe}-{vid_id}-clip-{int(s)}-{int(e) if e is not None else 'eof'}.mp4"
+    out_path = out_dir / name
+    concat_media(pieces, out_path)
+    return FileResponse(out_path, filename=name, media_type="video/mp4")
