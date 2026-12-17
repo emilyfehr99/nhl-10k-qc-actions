@@ -268,6 +268,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      models: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -301,6 +302,27 @@ jobs:
               "segments_missing": sum(len(r.get("segments_missing") or []) for r in rows),
               "games": rows,
           }
+          try:
+              import urllib.request
+              req = urllib.request.Request(
+                  "https://models.github.ai/inference/chat/completions",
+                  data=json.dumps({
+                      "model": "openai/gpt-4o-mini",
+                      "messages": [
+                          {"role": "system", "content": "You are an NHL video detection QC assistant. Briefly summarize run health, flag any failed games, missing segments, or abnormal detection counts."},
+                          {"role": "user", "content": json.dumps({k: v for k, v in summary.items() if k != "games"}) + "\nGames:\n" + json.dumps(rows)[:6000]},
+                      ],
+                      "max_tokens": 300,
+                  }).encode(),
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  summary["ai_qc_notes"] = json.loads(resp.read())["choices"][0]["message"]["content"]
+          except Exception as e:
+              summary["ai_qc_notes"] = f"unavailable: {e}"
           out = Path("qc_runs")
           out.mkdir(exist_ok=True)
           (out / f"summary-{os.environ.get('GITHUB_RUN_ID', 'local')}.json").write_text(json.dumps(summary, indent=2))
