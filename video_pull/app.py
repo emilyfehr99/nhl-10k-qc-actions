@@ -36,6 +36,12 @@ SKIP_HOSTS = {
     "gstatic.com", "google-analytics.com", "schema.org", "w3.org",
 }
 
+_VIDEO_HOST_RE = re.compile(
+    r"(dailymotion\.com|ok\.ru|rutube\.ru|vk\.com/video|streamable\.com|"
+    r"dood|filemoon|voe\.|mixdrop|streamtape|player\.html\?video=)",
+    re.I,
+)
+
 # short-TTL cache so repeated calls don't refetch the same listing page
 _link_cache: dict[tuple[str, int], tuple[float, tuple[str, str, list[dict]]]] = {}
 _page_cache: dict[str, tuple[float, dict[int, str]]] = {}
@@ -43,13 +49,21 @@ CACHE_TTL = 300
 
 
 def fetch_html(url: str) -> tuple[str, str]:
-    """Fetch a URL, following redirects. Returns (final_url, html)."""
-    try:
-        resp = httpx.get(url, headers=HEADERS, follow_redirects=True, timeout=30)
-        resp.raise_for_status()
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"Failed to fetch {url}: {e}")
-    return str(resp.url), resp.text
+    """Fetch a URL, following redirects. Returns (final_url, html).
+
+    Retries once — upstream listing sites throttle under parallel CI load.
+    """
+    last: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = httpx.get(url, headers=HEADERS, follow_redirects=True, timeout=45)
+            resp.raise_for_status()
+            return str(resp.url), resp.text
+        except httpx.HTTPError as e:
+            last = e
+            if attempt == 0:
+                time.sleep(2)
+    raise HTTPException(status_code=502, detail=f"Failed to fetch {url}: {last}")
 
 
 def page_title(html: str) -> str:
@@ -112,14 +126,9 @@ def extract_embeds(html: str, base_url: str) -> list[str]:
         if u not in embeds:
             embeds.append(u)
     # "server" buttons: anchors pointing at video-host player pages
-    host_re = re.compile(
-        r"(dailymotion\.com|ok\.ru|rutube\.ru|vk\.com/video|streamable\.com|"
-        r"dood|filemoon|voe\.|mixdrop|streamtape|player\.html\?video=)",
-        re.I,
-    )
     for a in soup.find_all("a", href=True):
         href = urljoin(base_url, a["href"].strip())
-        if href.startswith(("http://", "https://")) and host_re.search(href) and href not in embeds:
+        if href.startswith(("http://", "https://")) and _VIDEO_HOST_RE.search(href) and href not in embeds:
             embeds.append(href)
     return embeds
 
@@ -251,16 +260,22 @@ def probe_video(url: str) -> dict | None:
 
 
 def find_video_source(page_url: str) -> tuple[str, dict]:
-    """Fetch a page, find its video, return (source_url, yt-dlp info)."""
-    # try the page itself first — yt-dlp's generic extractor handles most embeds
-    info = probe_video(page_url)
-    if info:
-        return page_url, info
+    """Fetch a page, find its video, return (source_url, yt-dlp info).
+
+    Embed links are probed before the page URL itself: scraping the page with
+    yt-dlp's generic extractor can stall for ~60s on throttled hosts, while
+    the iframe/anchor embeds resolve in seconds.
+    """
     final_url, html = fetch_html(page_url)
-    for cand in extract_embeds(html, final_url):
+    candidates = extract_embeds(html, final_url)
+    candidates.sort(key=lambda u: 0 if _VIDEO_HOST_RE.search(u) else 1)
+    for cand in candidates:
         info = probe_video(cand)
         if info:
             return cand, info
+    info = probe_video(final_url)
+    if info:
+        return final_url, info
     raise HTTPException(status_code=404, detail="No downloadable video found on page")
 
 

@@ -130,15 +130,17 @@ def _num(value: float) -> str:
 
 def download_query(
     url: str,
-    index: int,
+    index: int | None = None,
     quality: str = "480",
     start: float | None = None,
     end: float | None = None,
     page: int = 1,
     q: str | None = None,
 ) -> dict[str, str]:
-    """Query params for GET /download. Page 1 is omitted so the URL matches the API examples."""
-    params = {"url": url, "index": str(int(index)), "quality": str(quality)}
+    """Query params for GET /download. A resolved video URL needs no index/page/q."""
+    params = {"url": url, "quality": str(quality)}
+    if index is not None:
+        params["index"] = str(int(index))
     if int(page) != 1:
         params["page"] = str(int(page))
     if q:
@@ -164,10 +166,17 @@ def teams_from_title(title: str) -> tuple[str, str]:
     return abbrev(home_name) or "HOME", abbrev(away_name) or "AWAY"
 
 
-def _get_json(url: str) -> dict:
+def _get_json(url: str, retries: int = 4) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "nhl-10k-qc"})
-    with urllib.request.urlopen(req, timeout=90) as r:
-        return json.loads(r.read().decode("utf-8"))
+    last: Exception | None = None
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as e:  # transient upstream 502/timeout — back off and retry
+            last = e
+            time.sleep(2 * (attempt + 1))
+    raise last if last else RuntimeError(f"GET {url} failed")
 
 
 def links(share_url: str, page: int = 1, q: str | None = None) -> dict:
@@ -219,10 +228,12 @@ def fetch_jobs(share_url: str, page: str, q: str | None) -> list[dict]:
     ensure_api()
     if str(page) == "all":
         first = links(share_url, 1, q)
-        pages = [1] + [int(p) for p in (first.get("pages_available") or []) if int(p) != 1]
-        bodies = [(1, first)]
-        for p in pages[1:]:
-            bodies.append((p, links(share_url, p, q)))
+        linked = [int(p) for p in (first.get("pages_available") or []) if int(p) != 1]
+        # the API fills pagination gaps via its URL template, so iterate the
+        # full range up to the last linked page instead of only linked pages
+        last = max(linked) if linked else 1
+        bodies = [(p, links(share_url, p, q)) for p in range(2, last + 1)]
+        bodies.insert(0, (1, first))
     else:
         bodies = [(int(page), links(share_url, int(page), q))]
     jobs = []
@@ -264,6 +275,10 @@ def build_plan(
         meta = probe(share_url, j["index"], j["page"], q)
         j["duration"] = float(meta.get("duration") or 0)
         j["parts"] = len(meta.get("parts") or []) or 1
+        # resolved at plan time so model jobs never re-hit the listing page —
+        # a transient 502 on /links was killing whole segments last run
+        j["source"] = meta.get("video_source") or ""
+        j["page_url"] = meta.get("page_url") or ""
         print(
             f"{j['key']} {j['duration']:.0f}s parts={j['parts']} {j['title']}",
             file=sys.stderr,
@@ -291,6 +306,11 @@ def build_plan(
                 "key": sk,
                 "start": -1 if a is None else int(a),
                 "end": -1 if b is None else int(b),
+                "source": j.get("source") or "",
+                "page_url": j.get("page_url") or "",
+                "title": j["title"],
+                "home": home,
+                "away": away,
             })
             keys.append(sk)
         games.append({
@@ -362,15 +382,25 @@ def combine_game(plan: dict, game_key: str, parts_dir: Path, out_dir: Path) -> P
     return dest
 
 
-def _download(params: dict[str, str], dest: Path) -> None:
+def _download(params: dict[str, str], dest: Path, retries: int = 3) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     url = f"{api_base()}/download?{urllib.parse.urlencode(params)}"
-    print(f"GET {url}", file=sys.stderr, flush=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "nhl-10k-qc"})
-    with urllib.request.urlopen(req, timeout=900) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f)
-    if dest.stat().st_size < 50_000:
-        raise SystemExit(f"download too small ({dest.stat().st_size} bytes)")
+    last: Exception | None = None
+    for attempt in range(retries):
+        print(f"GET {url} (attempt {attempt + 1})", file=sys.stderr, flush=True)
+        req = urllib.request.Request(url, headers={"User-Agent": "nhl-10k-qc"})
+        try:
+            with urllib.request.urlopen(req, timeout=900) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            if dest.stat().st_size >= 50_000:
+                return
+            last = RuntimeError(f"download too small ({dest.stat().st_size} bytes)")
+        except Exception as e:
+            last = e
+        if dest.exists():
+            dest.unlink()
+        time.sleep(5 * (attempt + 1))
+    raise SystemExit(f"download failed after {retries} attempts: {last}")
 
 
 def render_job(
@@ -380,23 +410,31 @@ def render_job(
     start: float | None,
     end: float | None,
     q: str | None,
+    video_url: str = "",
+    title: str = "",
+    home: str = "",
+    away: str = "",
 ) -> Path:
     page, index = parse_job_key(key)
     ensure_api()
-    body = links(share_url, page, q)
-    items = body.get("links") or []
-    if index < 0 or index >= len(items):
-        raise SystemExit(f"index {index} out of range on page {page} ({len(items)} videos)")
-    title = str(items[index].get("title") or key)
-    home, away = teams_from_title(title)
+    if video_url:
+        # plan-baked resolved URL: no listing lookup, immune to /links flakes
+        item_title = title or key
+        h, a = (home or "HOME"), (away or "HOME")
+        dl_params = download_query(video_url, quality=quality, start=start, end=end)
+    else:
+        body = links(share_url, page, q)
+        items = body.get("links") or []
+        if index < 0 or index >= len(items):
+            raise SystemExit(f"index {index} out of range on page {page} ({len(items)} videos)")
+        item_title = str(items[index].get("title") or key)
+        h, a = teams_from_title(item_title)
+        dl_params = download_query(share_url, index, quality, start, end, page, q)
     work = Path(os.environ.get("GAME_VIDEO_WORKDIR", f"/tmp/game_videos/{key}"))
     work.mkdir(parents=True, exist_ok=True)
     src = work / "source.mp4"
     if not (src.exists() and src.stat().st_size > 50_000):
-        _download(
-            download_query(share_url, index, quality, start, end, page, q),
-            src,
-        )
+        _download(dl_params, src)
     import cv2
     cap = cv2.VideoCapture(str(src))
     nframes = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -406,19 +444,20 @@ def render_job(
     out_dir = ROOT / "nhl_10k_qc_overlays"
     out_dir.mkdir(parents=True, exist_ok=True)
     window = "full" if start is None and end is None else f"{_num(start or 0)}-{_num(end) if end is not None else 'eof'}"
-    out = out_dir / f"{key}_{away}_at_{home}_{window}_overlay.mp4"
+    out = out_dir / f"{key}_{a}_at_{h}_{window}_overlay.mp4"
     cache = work / "cache"
-    print(f"{key} {away}@{home} frames={nframes} {title}", file=sys.stderr, flush=True)
+    print(f"{key} {a}@{h} frames={nframes} {item_title}", file=sys.stderr, flush=True)
     cmd = render_command(
         video=src,
         nframes=nframes,
-        home=home,
-        away=away,
+        home=h,
+        away=a,
         cache=cache,
         out=out,
         reuse=cache_ready(cache),
-        stride=4,
-        batch_size=1,
+        stride=int(os.environ.get("QC_STRIDE", "4")),
+        batch_size=int(os.environ.get("QC_BATCH", "1")),
+        work_width=int(os.environ.get("QC_WORK_WIDTH", "960")),
     )
     cmd.append("--skip-sticks")
     env = dict(os.environ)
@@ -449,6 +488,10 @@ def main() -> None:
     ap.add_argument("--start", type=float, default=None)
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--q", default=None)
+    ap.add_argument("--video-url", default="", help="resolved video/embed URL from the plan (skips listing lookup)")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--home", default="")
+    ap.add_argument("--away", default="")
     args = ap.parse_args()
     q = args.q or None
     if args.combine:
@@ -480,7 +523,10 @@ def main() -> None:
         if args.index is None:
             raise SystemExit("pass --only p1iNsMM, --plan-out, or --combine")
         key = job_key(int(args.page if args.page != "all" else 1), args.index)
-    render_job(args.url, key, args.quality, args.start, args.end, q)
+    render_job(
+        args.url, key, args.quality, args.start, args.end, q,
+        video_url=args.video_url, title=args.title, home=args.home, away=args.away,
+    )
 
 
 if __name__ == "__main__":

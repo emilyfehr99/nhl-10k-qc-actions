@@ -47,6 +47,21 @@ on:
         required: false
         default: ""
         type: string
+      stride:
+        description: Model frame stride (higher = faster, less coverage)
+        required: true
+        default: "4"
+        type: string
+      batch:
+        description: Detection batch size
+        required: true
+        default: "1"
+        type: string
+      work_width:
+        description: Detection working width px
+        required: true
+        default: "960"
+        type: string
 
 jobs:
   list:
@@ -145,12 +160,22 @@ jobs:
           Q: ${{ inputs.q }}
           START: ${{ matrix.segment.start }}
           END: ${{ matrix.segment.end }}
+          SEG_SOURCE: ${{ matrix.segment.source }}
+          SEG_TITLE: ${{ matrix.segment.title }}
+          SEG_HOME: ${{ matrix.segment.home }}
+          SEG_AWAY: ${{ matrix.segment.away }}
+          QC_STRIDE: ${{ inputs.stride }}
+          QC_BATCH: ${{ inputs.batch }}
+          QC_WORK_WIDTH: ${{ inputs.work_width }}
         run: |
           set -euo pipefail
           args=(python -u -m hockey_research.game_videos --url "$VIDEO_PULL_URL" --only "${{ matrix.segment.key }}" --quality "$QUALITY")
           if [ -n "$Q" ]; then args+=(--q "$Q"); fi
           if [ "$START" != "-1" ]; then args+=(--start "$START"); fi
           if [ "$END" != "-1" ]; then args+=(--end "$END"); fi
+          if [ -n "$SEG_SOURCE" ]; then
+            args+=(--video-url "$SEG_SOURCE" --title "$SEG_TITLE" --home "$SEG_HOME" --away "$SEG_AWAY")
+          fi
           "${args[@]}"
       - name: Upload clip
         if: always()
@@ -189,7 +214,37 @@ jobs:
           name: game-plan
           path: .
       - name: Concatenate the clips into the full game
+        id: combine
+        continue-on-error: true
         run: python -m hockey_research.game_videos --combine "${{ matrix.game }}" --plan plan.json --parts-dir parts
+      - name: Write per-game result
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          plan = json.loads(Path("plan.json").read_text())
+          game = "${{ matrix.game }}"
+          g = next((x for x in plan.get("games") or [] if x["key"] == game), {})
+          parts = [p for p in Path("parts").rglob("*.mp4") if "concat" not in p.name]
+          missing = [k for k in g.get("segments", [])
+                     if not any(p.name.startswith(k + "_") for p in parts)]
+          outs = list(Path("nhl_10k_qc_overlays").glob("*.mp4"))
+          rep = {
+              "game": game,
+              "title": g.get("title"),
+              "home": g.get("home"),
+              "away": g.get("away"),
+              "segments_total": len(g.get("segments", [])),
+              "segments_missing": missing,
+              "clips_found": len(parts),
+              "combined_ok": bool(outs) and not missing,
+              "output": outs[0].name if outs else "",
+              "run_id": "${{ github.run_id }}",
+          }
+          Path(f"result-{game}.json").write_text(json.dumps(rep, indent=2))
+          print(json.dumps(rep))
+          PY
       - name: Upload full game
         if: always()
         uses: actions/upload-artifact@v4
@@ -198,3 +253,65 @@ jobs:
           path: nhl_10k_qc_overlays/*.mp4
           if-no-files-found: warn
           retention-days: 14
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.game }}
+          path: result-${{ matrix.game }}.json
+          retention-days: 90
+
+  summary:
+    needs: [list, combine]
+    if: ${{ always() && needs.list.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download per-game results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Aggregate and commit summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          rows = []
+          for p in sorted(Path("results").glob("result-*.json")):
+              try:
+                  rows.append(json.loads(p.read_text()))
+              except Exception:
+                  pass
+          summary = {
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "run_url": os.environ.get("GITHUB_SERVER_URL", "") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + os.environ.get("GITHUB_RUN_ID", ""),
+              "games_total": len(rows),
+              "games_ok": sum(1 for r in rows if r.get("combined_ok")),
+              "segments_missing": sum(len(r.get("segments_missing") or []) for r in rows),
+              "games": rows,
+          }
+          out = Path("qc_runs")
+          out.mkdir(exist_ok=True)
+          (out / f"summary-{os.environ.get('GITHUB_RUN_ID', 'local')}.json").write_text(json.dumps(summary, indent=2))
+          print(f"games={summary['games_total']} ok={summary['games_ok']} missing_segs={summary['segments_missing']}")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add qc_runs/
+          if git diff --cached --quiet; then
+            echo "no summary changes to commit"
+          else
+            git commit -m "QC run summary ${GITHUB_RUN_ID}"
+            git push
+          fi
