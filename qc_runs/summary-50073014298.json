@@ -1,0 +1,21 @@
+{
+  "run_id": "50073014298",
+  "run_url": "https://github.com/emilyfehr99/nhl-10k-qc-actions/actions/runs/50073014298",
+  "games_total": 1,
+  "games_ok": 1,
+  "segments_missing": 0,
+  "games": [
+    {
+      "game": "p1i0",
+      "title": "New York Islanders @ Colorado Avalanche - NHL Regular Season - Full Game Replay - December 16, 2026",
+      "home": "COL",
+      "away": "NYI",
+      "segments_total": 1,
+      "segments_missing": [],
+      "clips_found": 1,
+      "combined_ok": true,
+      "output": "p1i0_NYI_at_COL_full_overlay.mp4",
+      "run_id": "50073014298"
+    }
+  ]
+}
