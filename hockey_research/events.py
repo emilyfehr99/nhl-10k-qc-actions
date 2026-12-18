@@ -1725,6 +1725,78 @@ def detect_events(
     return ev_df
 
 
+_BREAKUP_SUBS = ("PASS_INTERCEPT", "GIVEAWAY", "TAKEAWAY", "INTERCEPT")
+
+
+def annotate_contested_exits(events_df: pd.DataFrame) -> pd.DataFrame:
+    """Flag ZONE_EXIT/CLEAR plays whose exit pass was broken up nearby.
+
+    A tape-to-tape clear picked off at or before the blue line is contested —
+    it must not count as a clean zone exit. Appends ',contested=<subtype>' to
+    meta. Idempotent: rows already flagged are skipped.
+    """
+    if events_df is None or not len(events_df):
+        return events_df
+    df = events_df.copy()
+    needed = {"event", "subtype", "team", "t", "x_ft", "y_ft", "meta"}
+    if not needed.issubset(df.columns):
+        return df
+    is_exit = (df["event"] == "ZONE_EXIT") & (df["subtype"] == "CLEAR") & ~df["meta"].astype(str).str.contains("contested=")
+    exits = df[is_exit]
+    if not len(exits):
+        return df
+    sub_u = df["subtype"].astype(str).str.upper()
+    is_brk = (df["event"] == "TURNOVER") & sub_u.apply(lambda s: any(k in s for k in _BREAKUP_SUBS))
+    brk = df[is_brk]
+    if not len(brk):
+        return df
+
+    def _seg_dist(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
+        dx, dy = x1 - x0, y1 - y0
+        l2 = dx * dx + dy * dy
+        if l2 < 1e-6:
+            return math.hypot(px - x0, py - y0)
+        u = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / l2))
+        return math.hypot(px - (x0 + u * dx), py - (y0 + u * dy))
+
+    brk_list = [
+        (float(r["t"]), float(r["x_ft"]), float(r["y_ft"]), str(r.get("team", "")), str(r["subtype"]))
+        for _, r in brk.iterrows()
+        if np.isfinite(float(r.get("x_ft", np.nan))) and np.isfinite(float(r.get("y_ft", np.nan)))
+    ]
+    flagged = 0
+    for idx, ex in exits.iterrows():
+        t_e = float(ex["t"])
+        e_team = str(ex.get("team", "") or "")
+        has_route = all(
+            c in df.columns for c in ("x_start_ft", "y_start_ft", "x_end_ft", "y_end_ft")
+        ) and all(
+            np.isfinite(float(ex.get(c, np.nan))) for c in ("x_start_ft", "y_start_ft", "x_end_ft", "y_end_ft")
+        )
+        ex_pt = (float(ex["x_ft"]), float(ex["y_ft"])) if np.isfinite(float(ex.get("x_ft", np.nan))) else None
+        hit = ""
+        for t_b, bx, by, b_team, b_sub in brk_list:
+            if abs(t_b - t_e) > 2.0:
+                continue
+            if e_team and b_team and b_team == e_team:
+                continue  # same-team takeaway is not a broken-up exit pass
+            near = False
+            if has_route:
+                near = _seg_dist(bx, by, float(ex["x_start_ft"]), float(ex["y_start_ft"]), float(ex["x_end_ft"]), float(ex["y_end_ft"])) <= 25.0
+            if not near and ex_pt is not None:
+                near = math.hypot(bx - ex_pt[0], by - ex_pt[1]) <= 18.0
+            if near:
+                hit = b_sub.split("#", 1)[0].strip() or "TURNOVER"
+                break
+        if hit:
+            meta = str(ex.get("meta", "") or "")
+            df.at[idx, "meta"] = (meta + "," if meta else "") + f"contested={hit}"
+            flagged += 1
+    if flagged:
+        print(f"CONTESTED_EXITS: {flagged} clear exits had their pass broken up", flush=True)
+    return df
+
+
 def compute_clip_analytics(
     players_df: pd.DataFrame,
     puck_df: pd.DataFrame,
@@ -1774,7 +1846,7 @@ def compute_clip_analytics(
             "avg_pass_len_ft": 0.0, "royal_road_passes": 0,
             "turnovers_forced": 0, "turnovers_committed": 0, "hd_turnovers_forced": 0,
             "zone_entries_carry": 0, "zone_entries_dump": 0, "controlled_entry_pct": 0.0,
-            "zone_exits_carry": 0, "zone_exits_clear": 0, "controlled_exit_pct": 0.0,
+            "zone_exits_carry": 0, "zone_exits_clear": 0, "zone_exits_contested": 0, "controlled_exit_pct": 0.0,
             "entry_denials": 0, "dump_recoveries": 0,
             "possession_s": 0.0, "oz_time_s": 0.0, "nz_time_s": 0.0, "dz_time_s": 0.0,
             "ozone_share_pct": 0.0,
@@ -1878,6 +1950,8 @@ def compute_clip_analytics(
             elif ev == "ZONE_EXIT":
                 if sub == "CARRY":
                     teams[tm]["zone_exits_carry"] += 1
+                elif "contested=" in meta:
+                    teams[tm]["zone_exits_contested"] += 1
                 else:
                     teams[tm]["zone_exits_clear"] += 1
             elif ev == "ENTRY_DENIAL":

@@ -1326,6 +1326,9 @@ def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = N
         "BOARD_PASS": "Board Pass",
         "DROP_PASS": "Drop Pass",
         "TURNOVER": "Turnover",
+        "PASS": "Pass",
+        "INTERCEPT": "Intercept",
+        "GIVEAWAY": "Giveaway",
         "SHOT_ATTEMPT": "Shot",
         "GOAL": "Goal",
         "ONE_TIMER": "One-Timer",
@@ -1347,8 +1350,12 @@ def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = N
         title = f"{base}  {route}"
     elif ev in ("ZONE_ENTRY", "ZONE_EXIT") and sub_c:
         title = f"{sub_c.replace('_', ' ').title()} {base}"
+        if "contested=" in meta:
+            title = f"Contested {title}"
     elif ev == "TURNOVER" and sub_c:
-        kind = "Takeaway" if "TAKEAWAY" in sub_c.upper() else ("Intercept" if "INTERCEPT" in sub_c.upper() else "Turnover")
+        kind = ("Takeaway" if "TAKEAWAY" in sub_c.upper()
+                else "Giveaway" if "GIVEAWAY" in sub_c.upper()
+                else "Intercept" if "INTERCEPT" in sub_c.upper() else "Turnover")
         who = re.search(r"#\d+|\bS\d+\b", sub_c)
         title = f"{kind} {_pretty_token(who.group(0))}" if who else kind
     else:
@@ -1397,6 +1404,112 @@ def _events_up_to(events_df: pd.DataFrame, t_sec: float, state: RenderState | No
         state._ev_df = evs
     idx = int(np.searchsorted(state._ev_t, float(t_sec), side="right"))
     return state._ev_df.iloc[:idx]
+
+
+def _project_event_pts(pts_ft: list[tuple[float, float]], H_p2i: np.ndarray) -> np.ndarray | None:
+    arr = np.array(pts_ft, dtype=np.float64)
+    if not np.isfinite(arr).all():
+        return None
+    return np.round(_project_pts(arr, H_p2i)).astype(np.int32)
+
+
+def _draw_event_fx(
+    img: np.ndarray,
+    events_df: pd.DataFrame | None,
+    t_sec: float | None,
+    H_p2i: np.ndarray | None,
+) -> np.ndarray:
+    """Spatial markers on the ice plane for plays in the last ~2.5s.
+
+    Pass routes draw as arrows (green complete / orange contested), zone
+    entries+exits pulse as rings, turnovers get a cross, goals flash gold.
+    """
+    if events_df is None or not len(events_df) or H_p2i is None or t_sec is None:
+        return img
+    recent = events_df[(events_df["t"] <= float(t_sec)) & (events_df["t"] >= float(t_sec) - 2.5)]
+    if not len(recent):
+        return img
+    out = img
+    frame_h, frame_w = out.shape[:2]
+    scale = max(1.0, frame_w / 1280.0)
+
+    def _pt(er, xk: str, yk: str) -> tuple[float, float] | None:
+        try:
+            x, y = float(er.get(xk, np.nan)), float(er.get(yk, np.nan))
+        except (TypeError, ValueError):
+            return None
+        return (x, y) if np.isfinite(x) and np.isfinite(y) else None
+
+    for _, er in recent.iterrows():
+        age = max(0.0, float(t_sec) - float(er["t"]))
+        fade = max(0.30, 1.0 - age / 2.5)
+        ev = str(er.get("event", "") or "")
+        sub = str(er.get("subtype", "") or "")
+        meta = str(er.get("meta", "") or "")
+        col = EVENT_COLORS.get(ev, (226, 232, 240))
+        contested = "contested=" in meta
+        thick = max(1, int(round(2.2 * scale * fade)))
+
+        if ev in ("PASS", "PASS_COMPLETE", "BOARD_PASS", "DROP_PASS", "BREAKOUT_PASS",
+                  "HIGH_TO_LOW_PASS", "LOW_TO_HIGH_PASS", "D_TO_D_PASS", "STRETCH_PASS",
+                  "ROYAL_ROAD_PASS") or ("PASS" in ev and ev != "ZONE_ENTRY"):
+            p0, p1 = _pt(er, "x_start_ft", "y_start_ft"), _pt(er, "x_ft", "y_ft")
+            # emit() stores end point in x_ft/y_ft for passes (x_end mirrors it)
+            p1b = _pt(er, "x_end_ft", "y_end_ft")
+            end = p1b if p1b is not None else p1
+            if p0 is None or end is None:
+                continue
+            proj = _project_event_pts([p0, end], H_p2i)
+            if proj is None:
+                continue
+            (ax, ay), (bx, by) = proj[0], proj[1]
+            if contested or ev == "TURNOVER":
+                bgr = (34, 140, 230)  # orange: broken-up pass
+            else:
+                bgr = (col[2], col[1], col[0])
+            cv2.arrowedLine(out, (int(ax), int(ay)), (int(bx), int(by)), bgr, thick,
+                            cv2.LINE_AA, tipLength=0.18)
+            cv2.circle(out, (int(bx), int(by)), max(2, int(4 * scale * fade)), bgr, -1, cv2.LINE_AA)
+
+        elif ev in ("ZONE_ENTRY", "ZONE_EXIT"):
+            p = _pt(er, "x_ft", "y_ft")
+            if p is None:
+                continue
+            proj = _project_event_pts([p], H_p2i)
+            if proj is None:
+                continue
+            cx, cy = int(proj[0][0]), int(proj[0][1])
+            r = max(6, int((10 + 14 * (1.0 - fade)) * scale))
+            ring_col = (34, 140, 230) if contested else (col[2], col[1], col[0])
+            cv2.circle(out, (cx, cy), r, ring_col, max(1, thick), cv2.LINE_AA)
+            cv2.circle(out, (cx, cy), max(2, r // 3), ring_col, -1, cv2.LINE_AA)
+
+        elif ev in ("TURNOVER", "INTERCEPT"):
+            p = _pt(er, "x_ft", "y_ft")
+            if p is None:
+                continue
+            proj = _project_event_pts([p], H_p2i)
+            if proj is None:
+                continue
+            cx, cy = int(proj[0][0]), int(proj[0][1])
+            s = max(4, int(7 * scale * fade))
+            bgr = (col[2], col[1], col[0])
+            cv2.line(out, (cx - s, cy - s), (cx + s, cy + s), bgr, thick, cv2.LINE_AA)
+            cv2.line(out, (cx - s, cy + s), (cx + s, cy - s), bgr, thick, cv2.LINE_AA)
+
+        elif ev in ("GOAL", "SHOT_ATTEMPT", "ONE_TIMER", "REBOUND_SHOT", "BLOCKED_SHOT"):
+            p = _pt(er, "x_ft", "y_ft")
+            if p is None:
+                continue
+            proj = _project_event_pts([p], H_p2i)
+            if proj is None:
+                continue
+            cx, cy = int(proj[0][0]), int(proj[0][1])
+            bgr = (34, 197, 94) if ev == "GOAL" else (col[2], col[1], col[0])
+            r = max(3, int((8 if ev == "GOAL" else 5) * scale * fade))
+            cv2.circle(out, (cx, cy), r, bgr, max(1, thick), cv2.LINE_AA)
+
+    return out
 
 
 def _draw_events_overlay(
@@ -1734,6 +1847,7 @@ def render_modern_frame(
         img, speeds_mph = draw_trails_and_vectors(img, all_players_df, frame_idx, H_p2i)
     img = draw_player_rings(img, players_df, H_p2i)
     img = draw_puck_and_sticks(img, sticks_df, pucks_df, H_p2i=H_p2i, state=state)
+    img = _draw_event_fx(img, events_df, t_sec, H_p2i)
 
     _draw_pills_and_hud(
         img, players_df, residual_ft=residual_ft, speeds_mph=speeds_mph,

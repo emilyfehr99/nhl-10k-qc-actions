@@ -1293,6 +1293,7 @@ def main() -> None:
                 )
         except Exception:
             pass
+    events_df = EV.annotate_contested_exits(events_df)
     events_df.to_csv(cache / "events.csv", index=False)
     print(f"MICRO-EVENTS DETECTED ({len(events_df)}):")
     if len(events_df):
@@ -1416,7 +1417,7 @@ def main() -> None:
                 pk_df.to_csv(cache / "pucks.csv", index=False)
                 if not (args.reuse_cache and (cache / "events.csv").exists() and (cache / "events.csv").stat().st_size > 40):
                     if len(pl_df) and len(pk_df):
-                        events_df = EV.detect_events(pl_df, pk_df)
+                        events_df = EV.annotate_contested_exits(EV.detect_events(pl_df, pk_df))
                         events_df.to_csv(cache / "events.csv", index=False)
     elif not sticks_by_frame:
         missing = shaft_w.name if not shaft_w.exists() else blade_w.name
