@@ -6,10 +6,12 @@ local sequence context, asks Claude to verify/refine each detection, and
 writes events_verified.csv plus verify_report.json.
 
 Backends:
-  api     - Anthropic Messages API (needs ANTHROPIC_API_KEY)
-  cli     - `claude -p` subprocess (uses Claude Code login; needs `claude auth login`)
-  ollama  - local Ollama server at localhost:11434 (free, no key; --model = ollama tag)
-  github  - GitHub Models inference API (free; needs GITHUB_TOKEN/GH_TOKEN with models:read)
+  api       - Anthropic Messages API (needs ANTHROPIC_API_KEY)
+  cli       - `claude -p` subprocess (uses Claude Code login; needs `claude auth login`)
+  ollama    - local Ollama server at localhost:11434 (free, no key; --model = ollama tag)
+  github    - GitHub Models inference API (free; needs GITHUB_TOKEN/GH_TOKEN with models:read)
+  gemini    - Google AI Studio OpenAI-compatible API (free key; needs GEMINI_API_KEY)
+  openrouter- OpenRouter free/paid models (needs OPENROUTER_API_KEY)
 
 Usage:
   python -m hockey_research.claude_verify_events \
@@ -136,37 +138,49 @@ def call_ollama(prompt: str, model: str) -> str:
         return json.loads(resp.read())["response"]
 
 
-def call_github(prompt: str, model: str, max_tokens: int = 8192) -> str:
-    """GitHub Models chat-completions endpoint (OpenAI-compatible, free tier)."""
-    import urllib.request
-
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
-    if not token:
-        raise RuntimeError("github backend needs GITHUB_TOKEN or GH_TOKEN")
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0,
-            "max_tokens": max_tokens,
-        }
-    ).encode()
-    req = urllib.request.Request(
+# OpenAI-compatible chat-completions providers. Each entry:
+#   url, token env var, default model.
+OPENAI_COMPAT_PROVIDERS = {
+    "github": (
         "https://models.github.ai/inference/chat/completions",
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
+        ("GITHUB_TOKEN", "GH_TOKEN"),
+        "openai/gpt-4o-mini",
+    ),
+    "gemini": (
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "gemini-2.5-flash",
+    ),
+    "openrouter": (
+        "https://openrouter.ai/api/v1/chat/completions",
+        ("OPENROUTER_API_KEY",),
+        "meta-llama/llama-3.3-70b-instruct:free",
+    ),
+}
+
+
+def _chat_completions(url: str, token: str, model: str, messages: list[dict],
+                      max_tokens: int = 8192, temperature: float = 0) -> str:
+    """POST an OpenAI-style chat request; returns assistant text. Retries 429/5xx."""
     import time
     import urllib.error
+    import urllib.request
 
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if "github" in url:
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+        headers["Accept"] = "application/vnd.github+json"
+    req = urllib.request.Request(url, data=body, headers=headers)
     last_err: Exception | None = None
     for attempt in range(4):
         try:
@@ -179,10 +193,33 @@ def call_github(prompt: str, model: str, max_tokens: int = 8192) -> str:
             if e.code in (429, 500, 502, 503) and attempt < 3:
                 time.sleep(20 * (attempt + 1))
                 continue
-            raise RuntimeError(f"github models HTTP {e.code}: {e.read()[:200]!r}") from e
+            raise RuntimeError(f"chat API HTTP {e.code}: {e.read()[:200]!r}") from e
         except (json.JSONDecodeError, KeyError, IndexError) as e:
-            raise RuntimeError(f"github models bad response: {raw[:200]!r}") from e
-    raise RuntimeError(f"github models failed: {last_err}")
+            raise RuntimeError(f"chat API bad response: {raw[:200]!r}") from e
+    raise RuntimeError(f"chat API failed: {last_err}")
+
+
+def call_openai_compatible(prompt: str, backend: str, model: str,
+                           system: str = "", max_tokens: int = 8192) -> str:
+    url, envs, _default = OPENAI_COMPAT_PROVIDERS[backend]
+    token = ""
+    for env in envs:
+        token = os.environ.get(env) or ""
+        if token:
+            break
+    if not token:
+        raise RuntimeError(f"{backend} backend needs one of: {', '.join(envs)}")
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    return _chat_completions(url, token, model, messages, max_tokens=max_tokens)
+
+
+def call_github(prompt: str, model: str, max_tokens: int = 8192) -> str:
+    """GitHub Models chat-completions endpoint (OpenAI-compatible, free tier)."""
+    return call_openai_compatible(prompt, "github", model, system=SYSTEM_PROMPT,
+                                  max_tokens=max_tokens)
 
 
 def call_cli(prompt: str) -> str:
@@ -210,8 +247,10 @@ def call_backend(prompt: str, backend: str, model: str) -> str:
         return call_api(prompt, model)
     if backend == "ollama":
         return call_ollama(prompt, model)
-    if backend == "github":
-        return call_github(prompt, model)
+    if backend == "cli":
+        return call_cli(prompt)
+    if backend in OPENAI_COMPAT_PROVIDERS:
+        return call_openai_compatible(prompt, backend, model, system=SYSTEM_PROMPT)
     return call_cli(prompt)
 
 
@@ -250,7 +289,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--events", required=True, type=Path)
     ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--backend", choices=["api", "cli", "ollama", "github"], default="api")
+    ap.add_argument("--backend", choices=["api", "cli", "ollama", "github", "gemini", "openrouter"], default="api")
     ap.add_argument("--model", default=None,
                     help="claude model name for api/cli; ollama tag for ollama backend")
     ap.add_argument("--batch-size", type=int, default=20)
@@ -266,7 +305,7 @@ def main() -> int:
 
     model = args.model or (
         "huihui_ai/qwen3.5-abliterated:2B" if args.backend == "ollama"
-        else "openai/gpt-4o-mini" if args.backend == "github"
+        else OPENAI_COMPAT_PROVIDERS[args.backend][2] if args.backend in OPENAI_COMPAT_PROVIDERS
         else "claude-haiku-4-5"
     )
 

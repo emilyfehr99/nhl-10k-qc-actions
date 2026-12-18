@@ -1,0 +1,115 @@
+name: NHL intel backlog
+# Async LLM intelligence over accumulated qc-events artifacts.
+# Decoupled from the video pipeline: rate limits become a queue-drain
+# problem, not a blocker. Text intel only (play grades + goalie narrative);
+# vision audit needs the video and stays in game-videos.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: game-videos run ID to process ("latest" = newest successful run)
+        required: true
+        default: "latest"
+        type: string
+      budget:
+        description: Total LLM calls allowed across all games this run
+        required: true
+        default: "140"
+        type: string
+      backend:
+        description: LLM backend (github|gemini|openrouter)
+        required: true
+        default: "github"
+        type: choice
+        options: [github, gemini, openrouter]
+      games:
+        description: Comma-separated game keys, or "all"
+        required: false
+        default: "all"
+        type: string
+
+jobs:
+  intel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      actions: read
+      models: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Resolve source run
+        id: src
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RID="${{ inputs.run_id }}"
+          if [ "$RID" = "latest" ]; then
+            RID=$(gh api "repos/${{ github.repository }}/actions/workflows/game-videos.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].id')
+          fi
+          echo "run_id=$RID" >> "$GITHUB_OUTPUT"
+          echo "source run: $RID"
+      - name: Download qc-events artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p intel_in zips
+          gh api "repos/${{ github.repository }}/actions/runs/${{ steps.src.outputs.run_id }}/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("qc-events-")) | "\(.id) \(.name)"' > zips/list.txt
+          wc -l zips/list.txt
+          while read -r aid name; do
+            game="${name#qc-events-}"
+            mkdir -p "intel_in/$game"
+            gh api "repos/${{ github.repository }}/actions/artifacts/$aid/zip" > "zips/$name.zip"
+            unzip -o -q "zips/$name.zip" -d "intel_in/$game"
+          done < zips/list.txt
+          ls intel_in | head -30
+      - name: Run intel per game within budget
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PYTHONUNBUFFERED: "1"
+          BACKEND: ${{ inputs.backend }}
+          BUDGET: ${{ inputs.budget }}
+          GAMES: ${{ inputs.games }}
+          SRC_RUN: ${{ steps.src.outputs.run_id }}
+        run: |
+          set -uo pipefail
+          remaining="$BUDGET"
+          mkdir -p "qc_runs/intel/${SRC_RUN}"
+          for d in intel_in/*/; do
+            game=$(basename "$d")
+            if [ "$GAMES" != "all" ] && ! echo ",$GAMES," | grep -q ",$game,"; then
+              continue
+            fi
+            [ -f "$d/events_all.csv" ] || { echo "skip $game: no events_all.csv"; continue; }
+            [ "$remaining" -le 0 ] && { echo "budget exhausted"; break; }
+            echo "=== $game (remaining=$remaining) ==="
+            python -m hockey_research.game_intel \
+              --events "$d/events_all.csv" --plan "$d/plan.json" --game "$game" \
+              --skip-vision --goalie-json "$d/goalie_merged.json" \
+              --backend "$BACKEND" --max-calls "$remaining" \
+              --out "$d/game_intel.json" || echo "intel failed for $game"
+            used=$(python -c "import json;print(json.load(open('$d/game_intel.json')).get('llm_calls',0))" 2>/dev/null || echo 0)
+            remaining=$((remaining - used))
+            cp "$d/game_intel.json" "qc_runs/intel/${SRC_RUN}/${game}.json" 2>/dev/null || true
+          done
+          echo "spend: $((BUDGET - remaining))/$BUDGET calls"
+      - name: Commit intel results
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add qc_runs/intel/ || true
+          if git diff --cached --quiet; then
+            echo "no intel results to commit"
+            exit 0
+          fi
+          git commit -m "Intel backlog ${SRC_RUN}"
+          git push

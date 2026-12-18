@@ -26,12 +26,22 @@ import urllib.request
 from pathlib import Path
 
 try:
-    from hockey_research.claude_verify_events import call_backend, extract_json_array
+    from hockey_research.claude_verify_events import (
+        OPENAI_COMPAT_PROVIDERS, _chat_completions, call_backend, extract_json_array,
+    )
 except ImportError:  # flat sys.path (hockey_research on PYTHONPATH)
-    from claude_verify_events import call_backend, extract_json_array
+    from claude_verify_events import (
+        OPENAI_COMPAT_PROVIDERS, _chat_completions, call_backend, extract_json_array,
+    )
 
 PLAY_GAP_S = 5.0
-MODELS_URL = "https://models.github.ai/inference/chat/completions"
+
+# Vision-capable default model per OpenAI-compatible provider.
+VISION_MODELS = {
+    "github": "openai/gpt-4o-mini",
+    "gemini": "gemini-2.5-flash",
+    "openrouter": "qwen/qwen2.5-vl-72b-instruct:free",
+}
 
 ANALYST_PROMPT = """You are an NHL video-analytics broadcaster grading automated play
 sequences from a computer-vision tracker. Each PLAY is a timed sequence of
@@ -156,10 +166,17 @@ def play_text(play: dict) -> str:
     return f"{head}\n  {toks}"
 
 
-def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 8) -> list[dict]:
+def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 20,
+                max_calls: int = 0) -> tuple[list[dict], int]:
+    """Grade plays in LLM batches. max_calls>0 caps LLM calls (0=unlimited).
+    Returns (results, calls_used)."""
     results: list[dict] = []
     batches = [plays[i : i + batch_size] for i in range(0, len(plays), batch_size)]
+    calls = 0
     for bi, batch in enumerate(batches):
+        if max_calls and calls >= max_calls:
+            break
+        calls += 1
         prompt = (
             "Grade these NHL play sequences.\n\n"
             + "\n\n".join(play_text(p) for p in batch)
@@ -188,7 +205,17 @@ def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 8
             })
         if (bi + 1) % 5 == 0:
             print(f"  graded {bi + 1}/{len(batches)} play batches", file=sys.stderr)
-    return results
+    # Plays beyond the call budget get null grades rather than being dropped.
+    graded_ids = {r["play"] for r in results}
+    for p in plays:
+        if p["i"] not in graded_ids:
+            results.append({
+                "play": p["i"], "seg": p["seg"], "t0": round(p["t0"], 1), "t1": round(p["t1"], 1),
+                "n_events": len(p["events"]), "grade": None, "kind": "", "key_moment": False,
+                "summary": "", "flags": ["ungraded: call budget exhausted"],
+            })
+    results.sort(key=lambda r: r["play"])
+    return results, calls
 
 
 def merge_goalie_stats(parts_dir: Path, seg_order: list[str]) -> dict:
@@ -296,46 +323,42 @@ def grab_frame(mp4: Path, t: float, dest: Path) -> bool:
     return proc.returncode == 0 and dest.exists() and dest.stat().st_size > 2000
 
 
-def call_vision(image_b64: str, claim: str, model: str, token: str) -> dict:
-    body = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": VISION_PROMPT.format(claim=claim)},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
-        ]}],
-        "temperature": 0, "max_tokens": 300,
-    }).encode()
-    req = urllib.request.Request(
-        MODELS_URL, data=body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
-                 "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
-    )
-    import time
-    import urllib.error
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read())
-            text = data["choices"][0]["message"]["content"]
-            m = re.search(r"\{.*\}", text, re.DOTALL)
-            return json.loads(m.group(0)) if m else {"verdict": "unclear", "note": text[:100]}
-        except urllib.error.HTTPError as e:
-            if e.code in (429, 500, 502, 503) and attempt < 2:
-                time.sleep(20 * (attempt + 1))
-                continue
-            return {"verdict": "error", "note": f"HTTP {e.code}"}
-        except Exception as e:
-            return {"verdict": "error", "note": str(e)[:100]}
-    return {"verdict": "error", "note": "retries exhausted"}
+def _provider_token(backend: str) -> str:
+    for env in OPENAI_COMPAT_PROVIDERS[backend][1]:
+        tok = __import__("os").environ.get(env) or ""
+        if tok:
+            return tok
+    return ""
+
+
+def call_vision(image_b64: str, claim: str, backend: str, model: str) -> dict:
+    """Send one frame + claim to a vision-capable chat model."""
+    url, _envs, _d = OPENAI_COMPAT_PROVIDERS[backend]
+    token = _provider_token(backend)
+    if not token:
+        return {"verdict": "error", "note": f"no token for {backend}"}
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": VISION_PROMPT.format(claim=claim)},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
+    ]}]
+    try:
+        text = _chat_completions(url, token, model, messages, max_tokens=300, temperature=0)
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        return json.loads(m.group(0)) if m else {"verdict": "unclear", "note": text[:100]}
+    except Exception as e:
+        return {"verdict": "error", "note": str(e)[:100]}
 
 
 def visual_audit(rows: list[dict], plan_path: Path, game_key: str, parts_dir: Path,
-                 out_csv: Path, max_audit: int = 20) -> dict:
+                 out_csv: Path, max_audit: int = 8, backend: str = "github",
+                 vision_model: str = "", max_calls: int = 0) -> dict:
     """Grab a frame at each candidate event in the concatenated game video and
     ask the vision model to confirm the detection."""
-    token = __import__("os").environ.get("GITHUB_TOKEN") or __import__("os").environ.get("GH_TOKEN") or ""
-    if not token:
-        return {"audited": 0, "verdicts": {}, "skipped": "no token"}
+    if backend not in OPENAI_COMPAT_PROVIDERS:
+        return {"audited": 0, "verdicts": {}, "skipped": f"backend {backend} has no chat API"}
+    if not _provider_token(backend):
+        return {"audited": 0, "verdicts": {}, "skipped": f"no token for {backend}"}
+    model = vision_model or VISION_MODELS.get(backend, "openai/gpt-4o-mini")
     offsets = segment_offsets(plan_path, game_key, parts_dir)
     if not offsets:
         return {"audited": 0, "verdicts": {}, "skipped": "no segment offsets"}
@@ -350,8 +373,10 @@ def visual_audit(rows: list[dict], plan_path: Path, game_key: str, parts_dir: Pa
     tmp = Path("/tmp/visual_audit")
     tmp.mkdir(exist_ok=True)
     results = []
-    model = "openai/gpt-4o-mini"
+    calls = 0
     for i, r in enumerate(audit_candidates(rows, max_audit)):
+        if max_calls and calls >= max_calls:
+            break
         seg = str(r.get("game_id", ""))
         if seg not in offsets:
             continue
@@ -366,7 +391,8 @@ def visual_audit(rows: list[dict], plan_path: Path, game_key: str, parts_dir: Pa
         b64 = base64.b64encode(frame.read_bytes()).decode()
         claim = (f"{r.get('event')}/{r.get('subtype') or '-'} team={r.get('team')} "
                  f"t={r.get('t')}s meta={str(r.get('meta') or '')[:120]}")
-        v = call_vision(b64, claim, model, token)
+        calls += 1
+        v = call_vision(b64, claim, backend, model)
         results.append({**{k: r.get(k, "") for k in ("game_id", "t", "event", "subtype", "team", "meta")},
                         "verdict": v.get("verdict", "error"), "note": (v.get("note") or "")[:200]})
         frame.unlink(missing_ok=True)
@@ -380,7 +406,8 @@ def visual_audit(rows: list[dict], plan_path: Path, game_key: str, parts_dir: Pa
             w.writerows(results)
     from collections import Counter
     stats = Counter(r["verdict"] for r in results)
-    return {"audited": len(results), "verdicts": dict(stats), "model": model}
+    return {"audited": len(results), "llm_calls": calls, "verdicts": dict(stats),
+            "backend": backend, "model": model}
 
 
 def main() -> int:
@@ -390,28 +417,51 @@ def main() -> int:
     ap.add_argument("--game", required=True)
     ap.add_argument("--parts-dir", type=Path, default=Path("parts"))
     ap.add_argument("--out", type=Path, default=Path("game_intel.json"))
-    ap.add_argument("--backend", default="github")
-    ap.add_argument("--model", default="openai/gpt-4o-mini")
-    ap.add_argument("--batch-size", type=int, default=8)
-    ap.add_argument("--max-audit", type=int, default=20)
+    ap.add_argument("--backend", default="github",
+                    choices=["github", "gemini", "openrouter"])
+    ap.add_argument("--model", default="")
+    ap.add_argument("--vision-model", default="")
+    ap.add_argument("--batch-size", type=int, default=20)
+    ap.add_argument("--max-audit", type=int, default=8)
+    ap.add_argument("--max-calls", type=int, default=0,
+                    help="total LLM call budget for this game (0=unlimited)")
+    ap.add_argument("--goalie-json", type=Path, default=None,
+                    help="pre-merged goalie stats JSON (backlog mode; skips parts scan)")
     ap.add_argument("--skip-vision", action="store_true")
     args = ap.parse_args()
+
+    if not args.model:
+        args.model = VISION_MODELS.get(args.backend, "openai/gpt-4o-mini") \
+            if args.backend in VISION_MODELS else "openai/gpt-4o-mini"
 
     rows = load_events(args.events)
     seg_order = segment_order(args.plan, args.game)
     plays = segment_plays(rows, seg_order)
     print(f"{len(rows)} events -> {len(plays)} plays (game={args.game})", file=sys.stderr)
 
-    graded = grade_plays(plays, args.backend, args.model, args.batch_size) if plays else []
-    goalie = merge_goalie_stats(args.parts_dir, seg_order)
+    # Budget order: goalie narrative (1 call) -> play grading -> vision audit.
+    budget = args.max_calls
+    llm_calls = 0
+
+    goalie = (json.loads(args.goalie_json.read_text()) if args.goalie_json and args.goalie_json.exists()
+              else merge_goalie_stats(args.parts_dir, seg_order))
     narrative = goalie_narrative(goalie, args.backend, args.model)
+    llm_calls += 1  # narrative attempt counts against budget even on failure
+    remaining = max(0, budget - llm_calls) if budget else 0
+
+    graded, grade_calls = grade_plays(plays, args.backend, args.model,
+                                      args.batch_size, max_calls=remaining)
+    llm_calls += grade_calls
 
     intel = {
         "game": args.game,
         "events": len(rows),
         "plays": len(plays),
+        "llm_calls": llm_calls,
+        "call_budget": args.max_calls or None,
         "grades": {
-            "mean": round(sum(g["grade"] or 0 for g in graded) / len(graded), 2) if graded else None,
+            "mean": round(sum(g["grade"] or 0 for g in graded if g.get("grade")) /
+                          max(1, sum(1 for g in graded if g.get("grade"))), 2) if any(g.get("grade") for g in graded) else None,
             "distribution": {str(k): sum(1 for g in graded if g.get("grade") == k) for k in range(1, 6)},
             "key_moments": sum(1 for g in graded if g.get("key_moment")),
         },
@@ -422,10 +472,17 @@ def main() -> int:
 
     if not args.skip_vision:
         audit_csv = args.out.with_name("visual_audit.csv")
-        intel["visual_audit"] = visual_audit(rows, args.plan, args.game, args.parts_dir, audit_csv, args.max_audit)
+        remaining = max(0, budget - llm_calls) if budget else 0
+        intel["visual_audit"] = visual_audit(
+            rows, args.plan, args.game, args.parts_dir, audit_csv,
+            max_audit=args.max_audit, backend=args.backend,
+            vision_model=args.vision_model, max_calls=remaining)
+        llm_calls += intel["visual_audit"].get("llm_calls", 0)
+        intel["llm_calls"] = llm_calls
 
+    args.out.with_name("goalie_merged.json").write_text(json.dumps(goalie, indent=2))
     args.out.write_text(json.dumps(intel, indent=2))
-    print(json.dumps({k: intel[k] for k in ("game", "events", "plays", "grades")}, indent=2))
+    print(json.dumps({k: intel[k] for k in ("game", "events", "plays", "grades", "llm_calls")}, indent=2))
     if "visual_audit" in intel:
         print(json.dumps(intel["visual_audit"], indent=2))
     return 0

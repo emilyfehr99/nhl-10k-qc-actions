@@ -62,6 +62,17 @@ on:
         required: true
         default: "960"
         type: string
+      intel_backend:
+        description: LLM backend for verify/intel/audit (github|gemini|openrouter)
+        required: true
+        default: "github"
+        type: choice
+        options: [github, gemini, openrouter]
+      intel_max_calls:
+        description: Max LLM calls per game for intel+audit (0 = unlimited)
+        required: true
+        default: "40"
+        type: string
 
 jobs:
   list:
@@ -250,20 +261,26 @@ jobs:
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
           python -m hockey_research.claude_verify_events \
-            --events events_all.csv --backend github --batch-size 40 \
+            --events events_all.csv --backend "${{ inputs.intel_backend }}" --batch-size 100 \
             --out events_verified.csv
       - name: Game intelligence report
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
           python -m hockey_research.game_intel \
             --events events_all.csv --plan plan.json --game "${{ matrix.game }}" \
-            --parts-dir parts --out game_intel.json --max-audit 20
+            --parts-dir parts --out game_intel.json \
+            --backend "${{ inputs.intel_backend }}" \
+            --max-audit 8 --max-calls "${{ inputs.intel_max_calls }}"
       - name: Write per-game result
         if: always()
         run: |
@@ -329,6 +346,8 @@ jobs:
             events_verified.report.json
             game_intel.json
             visual_audit.csv
+            plan.json
+            goalie_merged.json
           if-no-files-found: warn
           retention-days: 90
 
