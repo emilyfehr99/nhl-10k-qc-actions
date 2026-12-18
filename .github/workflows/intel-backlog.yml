@@ -127,5 +127,11 @@ jobs:
             exit 0
           fi
           git commit -m "Intel backlog ${SRC_RUN}"
-          git pull --rebase origin main || true
-          git push
+          # Concurrent runs race on main; retry pull+push until it lands.
+          pushed=0
+          for i in 1 2 3 4 5; do
+            if git pull --rebase origin main && git push; then pushed=1; break; fi
+            echo "push attempt $i failed; retrying in $((i * 5))s"
+            sleep $((i * 5))
+          done
+          [ "$pushed" = "1" ]
