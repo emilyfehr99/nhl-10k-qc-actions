@@ -183,11 +183,12 @@ def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 2
             + "\n\nReturn the JSON array of grades only."
         )
         try:
-            text = call_backend(prompt, backend, model)
+            text = call_backend(prompt, backend, model, system=ANALYST_PROMPT)
             verdicts = extract_json_array(text)
         except Exception:
             try:
-                text = call_backend(prompt + "\n\nIMPORTANT: output ONLY the raw JSON array, no prose.", backend, model)
+                text = call_backend(prompt + "\n\nIMPORTANT: output ONLY the raw JSON array, no prose.",
+                                    backend, model, system=ANALYST_PROMPT)
                 verdicts = extract_json_array(text)
             except Exception as e:
                 print(f"play batch {bi} failed: {e}", file=sys.stderr)
@@ -260,9 +261,9 @@ def merge_goalie_stats(parts_dir: Path, seg_order: list[str]) -> dict:
 def goalie_narrative(stats: dict, backend: str, model: str) -> dict:
     if not stats.get("teams"):
         return {}
-    prompt = GOALIE_PROMPT + "\n\nMeasured features:\n" + json.dumps(stats, indent=2)
+    prompt = "Measured goalie features:\n" + json.dumps(stats, indent=2)
     try:
-        text = call_backend(prompt, backend, model)
+        text = call_backend(prompt, backend, model, system=GOALIE_PROMPT)
         m = re.search(r"\{.*\}", text, re.DOTALL)
         data = json.loads(m.group(0)) if m else {}
         return data if isinstance(data, dict) else {}
@@ -418,7 +419,7 @@ def main() -> int:
     ap.add_argument("--parts-dir", type=Path, default=Path("parts"))
     ap.add_argument("--out", type=Path, default=Path("game_intel.json"))
     ap.add_argument("--backend", default="github",
-                    choices=["github", "gemini", "openrouter"])
+                    choices=["github", "gemini", "openrouter", "ollama"])
     ap.add_argument("--model", default="")
     ap.add_argument("--vision-model", default="")
     ap.add_argument("--batch-size", type=int, default=20)
@@ -431,8 +432,8 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.model:
-        args.model = VISION_MODELS.get(args.backend, "openai/gpt-4o-mini") \
-            if args.backend in VISION_MODELS else "openai/gpt-4o-mini"
+        args.model = ("qwen3:4b" if args.backend == "ollama"
+                      else VISION_MODELS.get(args.backend, "openai/gpt-4o-mini"))
 
     rows = load_events(args.events)
     seg_order = segment_order(args.plan, args.game)

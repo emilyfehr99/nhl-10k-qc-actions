@@ -17,11 +17,16 @@ on:
         default: "140"
         type: string
       backend:
-        description: LLM backend (github|gemini|openrouter)
+        description: LLM backend (github|gemini|openrouter|ollama-on-runner)
         required: true
         default: "github"
         type: choice
-        options: [github, gemini, openrouter]
+        options: [github, gemini, openrouter, ollama]
+      ollama_model:
+        description: Ollama model tag when backend=ollama (runs free on the runner CPU)
+        required: false
+        default: "qwen3:4b"
+        type: string
       games:
         description: Comma-separated game keys, or "all"
         required: false
@@ -53,6 +58,13 @@ jobs:
           fi
           echo "run_id=$RID" >> "$GITHUB_OUTPUT"
           echo "source run: $RID"
+      - name: Install Ollama (free CPU inference on the runner)
+        if: inputs.backend == 'ollama'
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          (ollama serve > /tmp/ollama.log 2>&1 &) 
+          sleep 3
+          ollama pull "${{ inputs.ollama_model }}"
       - name: Download qc-events artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -79,10 +91,13 @@ jobs:
           BUDGET: ${{ inputs.budget }}
           GAMES: ${{ inputs.games }}
           SRC_RUN: ${{ steps.src.outputs.run_id }}
+          OLLAMA_MODEL: ${{ inputs.ollama_model }}
         run: |
           set -uo pipefail
           remaining="$BUDGET"
           mkdir -p "qc_runs/intel/${SRC_RUN}"
+          extra=()
+          if [ "$BACKEND" = "ollama" ]; then extra+=(--model "$OLLAMA_MODEL"); fi
           for d in intel_in/*/; do
             game=$(basename "$d")
             if [ "$GAMES" != "all" ] && ! echo ",$GAMES," | grep -q ",$game,"; then
@@ -95,7 +110,7 @@ jobs:
               --events "$d/events_all.csv" --plan "$d/plan.json" --game "$game" \
               --skip-vision --goalie-json "$d/goalie_merged.json" \
               --backend "$BACKEND" --max-calls "$remaining" \
-              --out "$d/game_intel.json" || echo "intel failed for $game"
+              "${extra[@]}" --out "$d/game_intel.json" || echo "intel failed for $game"
             used=$(python -c "import json;print(json.load(open('$d/game_intel.json')).get('llm_calls',0))" 2>/dev/null || echo 0)
             remaining=$((remaining - used))
             cp "$d/game_intel.json" "qc_runs/intel/${SRC_RUN}/${game}.json" 2>/dev/null || true

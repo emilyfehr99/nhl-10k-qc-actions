@@ -118,13 +118,14 @@ def call_api(prompt: str, model: str, max_tokens: int = 8192) -> str:
     return "".join(b.text for b in msg.content if b.type == "text")
 
 
-def call_ollama(prompt: str, model: str) -> str:
+def call_ollama(prompt: str, model: str, system: str = "") -> str:
     import urllib.request
 
+    full_prompt = f"{system}\n\n{prompt}" if system else prompt
     body = json.dumps(
         {
             "model": model,
-            "prompt": f"{SYSTEM_PROMPT}\n\n{prompt}",
+            "prompt": full_prompt,
             "stream": False,
             "think": False,
             "options": {"temperature": 0, "num_ctx": 16384},
@@ -242,15 +243,18 @@ def extract_json_array(text: str) -> list[dict]:
     return json.loads(m.group(0))
 
 
-def call_backend(prompt: str, backend: str, model: str) -> str:
+def call_backend(prompt: str, backend: str, model: str, system: str | None = None) -> str:
+    """system=None uses the verifier SYSTEM_PROMPT; pass a custom system prompt
+    (or "" for none) when calling from other layers like game_intel."""
+    sys_prompt = SYSTEM_PROMPT if system is None else system
     if backend == "api":
         return call_api(prompt, model)
     if backend == "ollama":
-        return call_ollama(prompt, model)
+        return call_ollama(prompt, model, system=sys_prompt)
     if backend == "cli":
         return call_cli(prompt)
     if backend in OPENAI_COMPAT_PROVIDERS:
-        return call_openai_compatible(prompt, backend, model, system=SYSTEM_PROMPT)
+        return call_openai_compatible(prompt, backend, model, system=sys_prompt)
     return call_cli(prompt)
 
 
