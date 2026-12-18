@@ -17,9 +17,9 @@ on:
         default: "140"
         type: string
       backend:
-        description: LLM backend (github|gemini|openrouter|ollama-on-runner)
+        description: LLM backend (ollama-on-runner is free/unlimited; github/gemini/openrouter need API access)
         required: true
-        default: "github"
+        default: "ollama"
         type: choice
         options: [github, gemini, openrouter, ollama]
       ollama_model:

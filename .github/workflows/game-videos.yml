@@ -63,11 +63,16 @@ on:
         default: "960"
         type: string
       intel_backend:
-        description: LLM backend for verify/intel/audit (github|gemini|openrouter)
+        description: LLM backend for verify/intel/audit (ollama runs free on the runner CPU; github/gemini/openrouter need API access)
         required: true
-        default: "github"
+        default: "ollama"
         type: choice
-        options: [github, gemini, openrouter]
+        options: [ollama, github, gemini, openrouter]
+      ollama_model:
+        description: Ollama model tag when intel_backend=ollama
+        required: true
+        default: "qwen3:4b"
+        type: string
       intel_max_calls:
         description: Max LLM calls per game for intel+audit (0 = unlimited)
         required: true
@@ -233,6 +238,13 @@ jobs:
         id: combine
         continue-on-error: true
         run: python -m hockey_research.game_videos --combine "${{ matrix.game }}" --plan plan.json --parts-dir parts
+      - name: Install Ollama (free CPU inference on the runner)
+        if: inputs.intel_backend == 'ollama'
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          (ollama serve > /tmp/ollama.log 2>&1 &)
+          sleep 3
+          ollama pull "${{ inputs.ollama_model }}"
       - name: Merge this game's detected events
         run: |
           python - <<'PY'
@@ -257,7 +269,7 @@ jobs:
               w.writerows(rows)
           print(f"{len(rows)} events from {len(csvs)} segments")
           PY
-      - name: Verify events with GitHub Models
+      - name: Verify events (LLM backend)
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -265,9 +277,9 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python -m hockey_research.claude_verify_events \
-            --events events_all.csv --backend "${{ inputs.intel_backend }}" --batch-size 100 \
-            --out events_verified.csv
+          args=(--events events_all.csv --backend "${{ inputs.intel_backend }}" --batch-size 100 --out events_verified.csv)
+          if [ "${{ inputs.intel_backend }}" = "ollama" ]; then args+=(--model "${{ inputs.ollama_model }}"); fi
+          python -m hockey_research.claude_verify_events "${args[@]}"
       - name: Game intelligence report
         continue-on-error: true
         env:
@@ -276,11 +288,12 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python -m hockey_research.game_intel \
-            --events events_all.csv --plan plan.json --game "${{ matrix.game }}" \
+          args=(--events events_all.csv --plan plan.json --game "${{ matrix.game }}" \
             --parts-dir parts --out game_intel.json \
             --backend "${{ inputs.intel_backend }}" \
-            --max-audit 8 --max-calls "${{ inputs.intel_max_calls }}"
+            --max-audit 8 --max-calls "${{ inputs.intel_max_calls }}")
+          if [ "${{ inputs.intel_backend }}" = "ollama" ]; then args+=(--model "${{ inputs.ollama_model }}"); fi
+          python -m hockey_research.game_intel "${args[@]}"
       - name: Write per-game result
         if: always()
         run: |
