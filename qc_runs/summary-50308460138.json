@@ -1,0 +1,50 @@
+{
+  "run_id": "50308460138",
+  "run_url": "https://github.com/emilyfehr99/nhl-10k-qc-actions/actions/runs/50308460138",
+  "games_total": 1,
+  "games_ok": 1,
+  "segments_missing": 0,
+  "games": [
+    {
+      "game": "p1i0",
+      "title": "Carolina Hurricanes @ Utah Mammoth - NHL Regular Season - Full Game Replay - December 17, 2026",
+      "home": "UTA",
+      "away": "CAR",
+      "segments_total": 1,
+      "segments_missing": [],
+      "clips_found": 1,
+      "combined_ok": true,
+      "output": "p1i0_CAR_at_UTA_full_overlay.mp4",
+      "run_id": "50308460138",
+      "verification": {
+        "events": 54,
+        "verdicts": {
+          "error": 54
+        },
+        "output": "events_verified.csv",
+        "model": "qwen3:4b",
+        "backend": "ollama"
+      },
+      "intel": {
+        "plays": 17,
+        "grades": {
+          "mean": null,
+          "distribution": {
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 0,
+            "5": 0
+          },
+          "key_moments": 0
+        },
+        "visual_audit": {
+          "audited": 0,
+          "verdicts": {},
+          "skipped": "backend ollama has no chat API"
+        }
+      }
+    }
+  ],
+  "ai_qc_notes": "unavailable: Expecting value: line 1 column 1 (char 0)"
+}
