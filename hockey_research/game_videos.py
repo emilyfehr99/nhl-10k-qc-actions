@@ -467,6 +467,12 @@ def render_job(
     if rc != 0 or not out.exists():
         raise SystemExit(f"render failed {key} rc={rc}")
     print(f"saved {out.name}", file=sys.stderr, flush=True)
+    qc_dir = ROOT / "qc_events"
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("events.csv", "analytics.json"):
+        src_f = cache / name
+        if src_f.exists() and src_f.stat().st_size > 0:
+            shutil.copy(src_f, qc_dir / f"{key}_{name}")
     return out
 
 

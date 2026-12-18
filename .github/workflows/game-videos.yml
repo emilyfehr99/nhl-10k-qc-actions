@@ -182,7 +182,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: seg-${{ matrix.segment.key }}
-          path: nhl_10k_qc_overlays/*.mp4
+          path: |
+            nhl_10k_qc_overlays/*.mp4
+            qc_events/**
           if-no-files-found: warn
           retention-days: 14
 
@@ -190,7 +192,10 @@ jobs:
     needs: [list, model]
     if: ${{ always() && needs.list.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      models: read
     strategy:
       fail-fast: false
       matrix:
@@ -217,6 +222,39 @@ jobs:
         id: combine
         continue-on-error: true
         run: python -m hockey_research.game_videos --combine "${{ matrix.game }}" --plan plan.json --parts-dir parts
+      - name: Merge this game's detected events
+        run: |
+          python - <<'PY'
+          import csv
+          from pathlib import Path
+          csvs = sorted(Path("parts").rglob("*_events.csv"))
+          rows = []
+          for f in csvs:
+              seg = f.name[: -len("_events.csv")]
+              with open(f, newline="") as fh:
+                  for r in csv.DictReader(fh):
+                      r["game_id"] = seg
+                      rows.append(r)
+          fields = list(rows[0].keys()) if rows else [
+              "frame", "t", "event", "subtype", "team", "track_id",
+              "x_ft", "y_ft", "x_start_ft", "y_start_ft", "x_end_ft", "y_end_ft",
+              "meta", "game_id",
+          ]
+          with open("events_all.csv", "w", newline="") as fh:
+              w = csv.DictWriter(fh, fieldnames=fields)
+              w.writeheader()
+              w.writerows(rows)
+          print(f"{len(rows)} events from {len(csvs)} segments")
+          PY
+      - name: Verify events with GitHub Models
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -m hockey_research.claude_verify_events \
+            --events events_all.csv --backend github --batch-size 40 \
+            --out events_verified.csv
       - name: Write per-game result
         if: always()
         run: |
@@ -242,6 +280,9 @@ jobs:
               "output": outs[0].name if outs else "",
               "run_id": "${{ github.run_id }}",
           }
+          vp = Path("events_verified.report.json")
+          if vp.exists():
+              rep["verification"] = json.loads(vp.read_text())
           Path(f"result-{game}.json").write_text(json.dumps(rep, indent=2))
           print(json.dumps(rep))
           PY
@@ -259,6 +300,17 @@ jobs:
         with:
           name: result-${{ matrix.game }}
           path: result-${{ matrix.game }}.json
+          retention-days: 90
+      - name: Upload verified events
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qc-events-${{ matrix.game }}
+          path: |
+            events_all.csv
+            events_verified.csv
+            events_verified.report.json
+          if-no-files-found: warn
           retention-days: 90
 
   summary:
