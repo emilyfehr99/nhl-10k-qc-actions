@@ -127,4 +127,5 @@ jobs:
             exit 0
           fi
           git commit -m "Intel backlog ${SRC_RUN}"
+          git pull --rebase origin main || true
           git push

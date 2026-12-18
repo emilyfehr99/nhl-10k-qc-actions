@@ -425,5 +425,6 @@ jobs:
             echo "no summary changes to commit"
           else
             git commit -m "QC run summary ${GITHUB_RUN_ID}"
+            git pull --rebase origin main || true
             git push
           fi
