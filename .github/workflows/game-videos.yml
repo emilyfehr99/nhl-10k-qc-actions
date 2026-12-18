@@ -255,6 +255,15 @@ jobs:
           python -m hockey_research.claude_verify_events \
             --events events_all.csv --backend github --batch-size 40 \
             --out events_verified.csv
+      - name: Game intelligence report
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python -m hockey_research.game_intel \
+            --events events_all.csv --plan plan.json --game "${{ matrix.game }}" \
+            --parts-dir parts --out game_intel.json --max-audit 20
       - name: Write per-game result
         if: always()
         run: |
@@ -283,6 +292,14 @@ jobs:
           vp = Path("events_verified.report.json")
           if vp.exists():
               rep["verification"] = json.loads(vp.read_text())
+          ip = Path("game_intel.json")
+          if ip.exists():
+              intel = json.loads(ip.read_text())
+              rep["intel"] = {
+                  "plays": intel.get("plays"),
+                  "grades": intel.get("grades"),
+                  "visual_audit": intel.get("visual_audit"),
+              }
           Path(f"result-{game}.json").write_text(json.dumps(rep, indent=2))
           print(json.dumps(rep))
           PY
@@ -310,6 +327,8 @@ jobs:
             events_all.csv
             events_verified.csv
             events_verified.report.json
+            game_intel.json
+            visual_audit.csv
           if-no-files-found: warn
           retention-days: 90
 

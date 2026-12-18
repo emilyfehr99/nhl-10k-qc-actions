@@ -469,7 +469,7 @@ def render_job(
     print(f"saved {out.name}", file=sys.stderr, flush=True)
     qc_dir = ROOT / "qc_events"
     qc_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("events.csv", "analytics.json"):
+    for name in ("events.csv", "analytics.json", "goalie_stats.json"):
         src_f = cache / name
         if src_f.exists() and src_f.stat().st_size > 0:
             shutil.copy(src_f, qc_dir / f"{key}_{name}")

@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Game-intelligence layer: turns per-segment detector output into a
+game-level report via GitHub Models.
+
+Pipeline (all in the combine job, per game):
+  events_all.csv + plan.json + qc_events/*_goalie_stats.json
+    -> segment plays (code, deterministic)
+    -> LLM play grading + goalie narrative (gpt-4o-mini, text)
+    -> optional visual audit of goals/shot attempts (frames -> vision model)
+    -> game_intel.json + visual_audit.csv
+
+First principles: code measures geometry and segments time; the LLM only
+interprets sequences it is shown. Nothing here invents stats.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import json
+import math
+import re
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+try:
+    from hockey_research.claude_verify_events import call_backend, extract_json_array
+except ImportError:  # flat sys.path (hockey_research on PYTHONPATH)
+    from claude_verify_events import call_backend, extract_json_array
+
+PLAY_GAP_S = 5.0
+MODELS_URL = "https://models.github.ai/inference/chat/completions"
+
+ANALYST_PROMPT = """You are an NHL video-analytics broadcaster grading automated play
+sequences from a computer-vision tracker. Each PLAY is a timed sequence of
+detected micro-events (zone entries/exits, passes, shots, hits, turnovers)
+with rink coordinates in feet (x=-100..100 goal line to goal line, y=-25..25
+boards). Events can be wrong or missing — use geometry and sequence logic.
+
+For each play return ONE JSON object:
+{"i": <play index>, "grade": <1-5 integer>, "kind": "<breakout|cycle|rush|defensive_stand|special_teams|scramble|other>",
+ "key_moment": <true|false>, "summary": "<<=140 char broadcast-style read>",
+ "flags": ["<suspicious detector artifact or hockey insight, if any>"]}
+
+Rules:
+- grade 5 = clear scoring chance / excellent play; 1 = turnover leading to grade-A chance against.
+- key_moment=true only for goals, HD scoring chances, or game-swinging turnovers.
+- flags: note contested exits miscounted as clean, impossible sequences, or standout individual effort.
+- Respond ONLY with a JSON array, one object per input play, same order.
+"""
+
+GOALIE_PROMPT = """You are an NHL goalie analyst. Given measured per-segment goalie
+features (computed deterministically from tracking data — trust the numbers,
+interpret the hockey), write a scouting paragraph of at most 120 words per
+team: crease depth discipline, lateral efficiency vs shot location, screen
+traffic faced, post-to-post economy, and one biggest strength + one concern.
+If a metric is null, do not invent it. Output JSON only:
+{"HOME": "<paragraph>", "AWAY": "<paragraph>"}"""
+
+VISION_PROMPT = """You are verifying computer-vision detections in an NHL broadcast.
+The frame was captured at the timestamp of a claimed event. Judge ONLY what
+the image shows.
+
+Claimed event: {claim}
+
+Respond ONLY with JSON: {{"verdict": "confirmed|false_positive|unclear",
+"note": "<<=100 char reason>"}}"""
+
+
+def load_events(path: Path) -> list[dict]:
+    with open(path, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def segment_order(plan_path: Path, game_key: str) -> list[str]:
+    plan = json.loads(plan_path.read_text())
+    game = next((g for g in plan.get("games") or [] if g.get("key") == game_key), None)
+    if game is None:
+        return []
+    return list(game.get("segments") or [])
+
+
+def _f(v, default=float("nan")) -> float:
+    try:
+        x = float(v)
+        return x if math.isfinite(x) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def segment_plays(rows: list[dict], seg_order: list[str]) -> list[dict]:
+    """Group a game's events into plays. Boundary: FACEOFF, GOAL, or >5s gap."""
+    rank = {k: i for i, k in enumerate(seg_order)}
+    rows = sorted(rows, key=lambda r: (rank.get(r.get("game_id", ""), 999), _f(r.get("t"))))
+    plays: list[dict] = []
+    cur: list[dict] = []
+    last_t: float | None = None
+    last_seg = ""
+
+    def flush():
+        nonlocal cur
+        if cur:
+            plays.append({"events": cur})
+            cur = []
+
+    for r in rows:
+        seg, t = r.get("game_id", ""), _f(r.get("t"), 0.0)
+        ev = str(r.get("event", ""))
+        boundary = (
+            not cur
+            or seg != last_seg
+            or ev == "FACEOFF"
+            or (last_t is not None and t - last_t > PLAY_GAP_S)
+        )
+        if boundary:
+            flush()
+        cur.append(r)
+        last_t, last_seg = t, seg
+        if ev == "GOAL":
+            flush()
+    flush()
+    # Drop empty/trivial plays (single faceoff or single event with no action)
+    plays = [p for p in plays if len(p["events"]) >= 2 or any(
+        str(e.get("event")) in ("SHOT_ATTEMPT", "GOAL", "ZONE_ENTRY", "ZONE_EXIT") for e in p["events"]
+    )]
+    for i, p in enumerate(plays):
+        p["i"] = i
+        p["t0"] = _f(p["events"][0].get("t"), 0.0)
+        p["t1"] = _f(p["events"][-1].get("t"), 0.0)
+        p["seg"] = p["events"][0].get("game_id", "")
+    return plays
+
+
+def _event_tok(r: dict) -> str:
+    ev, sub = str(r.get("event", "")), str(r.get("subtype", "") or "")
+    meta = str(r.get("meta", "") or "")
+    bits = [f"{ev}/{sub}" if sub else ev]
+    for key in ("outcome", "xG", "v", "contested"):
+        m = re.search(rf"{key}=([^,\s]+)", meta)
+        if m:
+            bits.append(f"{key}={m.group(1)}")
+    x, y = _f(r.get("x_ft")), _f(r.get("y_ft"))
+    if math.isfinite(x) and math.isfinite(y):
+        bits.append(f"@({x:.0f},{y:.0f})")
+    return " ".join(bits)
+
+
+def play_text(play: dict) -> str:
+    evs = play["events"]
+    head = f"PLAY {play['i']} seg={play['seg']} t={play['t0']:.0f}-{play['t1']:.0f}s"
+    toks = " | ".join(_event_tok(e) for e in evs[:14])
+    if len(evs) > 14:
+        toks += f" | ...+{len(evs) - 14}"
+    return f"{head}\n  {toks}"
+
+
+def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 8) -> list[dict]:
+    results: list[dict] = []
+    batches = [plays[i : i + batch_size] for i in range(0, len(plays), batch_size)]
+    for bi, batch in enumerate(batches):
+        prompt = (
+            "Grade these NHL play sequences.\n\n"
+            + "\n\n".join(play_text(p) for p in batch)
+            + "\n\nReturn the JSON array of grades only."
+        )
+        try:
+            text = call_backend(prompt, backend, model)
+            verdicts = extract_json_array(text)
+        except Exception:
+            try:
+                text = call_backend(prompt + "\n\nIMPORTANT: output ONLY the raw JSON array, no prose.", backend, model)
+                verdicts = extract_json_array(text)
+            except Exception as e:
+                print(f"play batch {bi} failed: {e}", file=sys.stderr)
+                verdicts = []
+        by_i = {v.get("i"): v for v in verdicts if isinstance(v, dict)}
+        for p in batch:
+            v = by_i.get(p["i"], {})
+            results.append({
+                "play": p["i"], "seg": p["seg"], "t0": round(p["t0"], 1), "t1": round(p["t1"], 1),
+                "n_events": len(p["events"]),
+                "grade": v.get("grade"), "kind": v.get("kind", ""),
+                "key_moment": bool(v.get("key_moment")),
+                "summary": (v.get("summary") or "")[:200],
+                "flags": v.get("flags") or [],
+            })
+        if (bi + 1) % 5 == 0:
+            print(f"  graded {bi + 1}/{len(batches)} play batches", file=sys.stderr)
+    return results
+
+
+def merge_goalie_stats(parts_dir: Path, seg_order: list[str]) -> dict:
+    """Merge per-segment goalie_stats.json: sum counts, weighted-average rates."""
+    acc: dict[str, dict] = {}
+    weights: dict[str, dict] = {}
+    for key in seg_order:
+        hits = [p for p in parts_dir.rglob(f"{key}_goalie_stats.json")]
+        if not hits:
+            continue
+        try:
+            stats = json.loads(hits[0].read_text())
+        except Exception:
+            continue
+        for tm, g in (stats.get("teams") or {}).items():
+            a = acc.setdefault(tm, {})
+            w = weights.setdefault(tm, {})
+            n = max(1, int(g.get("shots_faced") or 0))
+            for k, v in g.items():
+                if v is None:
+                    continue
+                if isinstance(v, (int, float)):
+                    if k in ("shots_faced", "goals_against", "goalie_tracks", "post_to_post_moves", "total_skate_ft"):
+                        a[k] = a.get(k, 0) + v
+                    else:
+                        # rate-like: accumulate weighted by shots faced
+                        a[k] = a.get(k, 0.0) + float(v) * n
+                        w[k] = w.get(k, 0) + n
+            a["_n"] = a.get("_n", 0) + n
+    for tm, a in acc.items():
+        n = max(1, a.pop("_n", 1))
+        for k in list(a.keys()):
+            if k in weights.get(tm, {}):
+                a[k] = round(a[k] / weights[tm][k], 3)
+        sf = a.get("shots_faced", 0)
+        ga = a.get("goals_against", 0)
+        a["save_pct_est"] = round(1.0 - ga / sf, 3) if sf else None
+        a["path_ft_per_shot"] = round(a.get("total_skate_ft", 0) / sf, 0) if sf else None
+    return {"teams": acc}
+
+
+def goalie_narrative(stats: dict, backend: str, model: str) -> dict:
+    if not stats.get("teams"):
+        return {}
+    prompt = GOALIE_PROMPT + "\n\nMeasured features:\n" + json.dumps(stats, indent=2)
+    try:
+        text = call_backend(prompt, backend, model)
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        data = json.loads(m.group(0)) if m else {}
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        print(f"goalie narrative failed: {e}", file=sys.stderr)
+        return {}
+
+
+def _ffprobe_duration(path: Path) -> float:
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True, timeout=60,
+    )
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def audit_candidates(rows: list[dict], max_audit: int) -> list[dict]:
+    """GOALs (all) + top-xG SOGs, capped. Returns rows with seg/t/xG."""
+    goals, sogs = [], []
+    for r in rows:
+        ev, sub = str(r.get("event", "")), str(r.get("subtype", "") or "")
+        if ev == "GOAL":
+            goals.append(r)
+        elif ev == "SHOT_ATTEMPT" and "SOG" in sub:
+            m = re.search(r"xG=([0-9.]+)", str(r.get("meta", "")))
+            r["_xg"] = float(m.group(1)) if m else 0.0
+            sogs.append(r)
+    sogs.sort(key=lambda r: -r.get("_xg", 0.0))
+    picked = goals + sogs[: max(0, max_audit - len(goals))]
+    return picked[:max_audit]
+
+
+def segment_offsets(plan_path: Path, game_key: str, parts_dir: Path) -> dict[str, tuple[float, Path]]:
+    """seg_key -> (start offset in concatenated video, part mp4 path)."""
+    order = segment_order(plan_path, game_key)
+    files = {p.name.split("_")[0]: p for p in parts_dir.rglob("*.mp4") if "concat" not in p.name}
+    offsets: dict[str, tuple[float, Path]] = {}
+    off = 0.0
+    for key in order:
+        f = files.get(key)
+        if f is None:
+            continue
+        offsets[key] = (off, f)
+        off += _ffprobe_duration(f)
+    return offsets
+
+
+def grab_frame(mp4: Path, t: float, dest: Path) -> bool:
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, t):.2f}", "-i", str(mp4),
+         "-frames:v", "1", "-q:v", "4", str(dest)],
+        capture_output=True, timeout=120,
+    )
+    return proc.returncode == 0 and dest.exists() and dest.stat().st_size > 2000
+
+
+def call_vision(image_b64: str, claim: str, model: str, token: str) -> dict:
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": VISION_PROMPT.format(claim=claim)},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"}},
+        ]}],
+        "temperature": 0, "max_tokens": 300,
+    }).encode()
+    req = urllib.request.Request(
+        MODELS_URL, data=body,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
+                 "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"},
+    )
+    import time
+    import urllib.error
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read())
+            text = data["choices"][0]["message"]["content"]
+            m = re.search(r"\{.*\}", text, re.DOTALL)
+            return json.loads(m.group(0)) if m else {"verdict": "unclear", "note": text[:100]}
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503) and attempt < 2:
+                time.sleep(20 * (attempt + 1))
+                continue
+            return {"verdict": "error", "note": f"HTTP {e.code}"}
+        except Exception as e:
+            return {"verdict": "error", "note": str(e)[:100]}
+    return {"verdict": "error", "note": "retries exhausted"}
+
+
+def visual_audit(rows: list[dict], plan_path: Path, game_key: str, parts_dir: Path,
+                 out_csv: Path, max_audit: int = 20) -> dict:
+    """Grab a frame at each candidate event in the concatenated game video and
+    ask the vision model to confirm the detection."""
+    token = __import__("os").environ.get("GITHUB_TOKEN") or __import__("os").environ.get("GH_TOKEN") or ""
+    if not token:
+        return {"audited": 0, "verdicts": {}, "skipped": "no token"}
+    offsets = segment_offsets(plan_path, game_key, parts_dir)
+    if not offsets:
+        return {"audited": 0, "verdicts": {}, "skipped": "no segment offsets"}
+    # Full concatenated video produced by the combine step (clip runs produce
+    # a single *_overlay.mp4 instead of *_full_overlay.mp4).
+    vids = list(Path("nhl_10k_qc_overlays").glob("*_full_overlay.mp4")) or \
+        sorted(Path("nhl_10k_qc_overlays").glob("*_overlay.mp4"))
+    if not vids:
+        return {"audited": 0, "verdicts": {}, "skipped": "no combined video"}
+    full_mp4 = vids[0]
+
+    tmp = Path("/tmp/visual_audit")
+    tmp.mkdir(exist_ok=True)
+    results = []
+    model = "openai/gpt-4o-mini"
+    for i, r in enumerate(audit_candidates(rows, max_audit)):
+        seg = str(r.get("game_id", ""))
+        if seg not in offsets:
+            continue
+        off, _part = offsets[seg]
+        t_abs = off + _f(r.get("t"), 0.0)
+        # Prefer the full concatenated video for frame grabs (one seek per event).
+        frame = tmp / f"audit_{i}.jpg"
+        if not grab_frame(full_mp4, t_abs, frame):
+            results.append({**{k: r.get(k, "") for k in ("game_id", "t", "event", "subtype", "team", "meta")},
+                            "verdict": "error", "note": "frame grab failed"})
+            continue
+        b64 = base64.b64encode(frame.read_bytes()).decode()
+        claim = (f"{r.get('event')}/{r.get('subtype') or '-'} team={r.get('team')} "
+                 f"t={r.get('t')}s meta={str(r.get('meta') or '')[:120]}")
+        v = call_vision(b64, claim, model, token)
+        results.append({**{k: r.get(k, "") for k in ("game_id", "t", "event", "subtype", "team", "meta")},
+                        "verdict": v.get("verdict", "error"), "note": (v.get("note") or "")[:200]})
+        frame.unlink(missing_ok=True)
+        print(f"  audit {i + 1}: {r.get('event')} -> {v.get('verdict')}", file=sys.stderr)
+
+    if results:
+        fields = ["game_id", "t", "event", "subtype", "team", "meta", "verdict", "note"]
+        with open(out_csv, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(results)
+    from collections import Counter
+    stats = Counter(r["verdict"] for r in results)
+    return {"audited": len(results), "verdicts": dict(stats), "model": model}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--events", required=True, type=Path)
+    ap.add_argument("--plan", required=True, type=Path)
+    ap.add_argument("--game", required=True)
+    ap.add_argument("--parts-dir", type=Path, default=Path("parts"))
+    ap.add_argument("--out", type=Path, default=Path("game_intel.json"))
+    ap.add_argument("--backend", default="github")
+    ap.add_argument("--model", default="openai/gpt-4o-mini")
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--max-audit", type=int, default=20)
+    ap.add_argument("--skip-vision", action="store_true")
+    args = ap.parse_args()
+
+    rows = load_events(args.events)
+    seg_order = segment_order(args.plan, args.game)
+    plays = segment_plays(rows, seg_order)
+    print(f"{len(rows)} events -> {len(plays)} plays (game={args.game})", file=sys.stderr)
+
+    graded = grade_plays(plays, args.backend, args.model, args.batch_size) if plays else []
+    goalie = merge_goalie_stats(args.parts_dir, seg_order)
+    narrative = goalie_narrative(goalie, args.backend, args.model)
+
+    intel = {
+        "game": args.game,
+        "events": len(rows),
+        "plays": len(plays),
+        "grades": {
+            "mean": round(sum(g["grade"] or 0 for g in graded) / len(graded), 2) if graded else None,
+            "distribution": {str(k): sum(1 for g in graded if g.get("grade") == k) for k in range(1, 6)},
+            "key_moments": sum(1 for g in graded if g.get("key_moment")),
+        },
+        "play_grades": graded,
+        "goalie_features": goalie,
+        "goalie_narrative": narrative,
+    }
+
+    if not args.skip_vision:
+        audit_csv = args.out.with_name("visual_audit.csv")
+        intel["visual_audit"] = visual_audit(rows, args.plan, args.game, args.parts_dir, audit_csv, args.max_audit)
+
+    args.out.write_text(json.dumps(intel, indent=2))
+    print(json.dumps({k: intel[k] for k in ("game", "events", "plays", "grades")}, indent=2))
+    if "visual_audit" in intel:
+        print(json.dumps(intel["visual_audit"], indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

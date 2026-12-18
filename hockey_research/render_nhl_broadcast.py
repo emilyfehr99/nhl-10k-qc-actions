@@ -1313,6 +1313,25 @@ def main() -> None:
             f"Exits={a['zone_exits_carry']}C/{a['zone_exits_clear']}Clr | Poss={a['possession_s']:.1f}s (OZ={a['oz_time_s']:.1f}s) | Gap={a['avg_entry_gap_ft']}ft"
         )
 
+    try:
+        import goalie_analytics as GA  # noqa: PLC0415
+
+        g_stats = GA.compute_goalie_features(
+            pl_df, pk_df, events_df, fps=float(fps_in),
+            attack_gx=EV._infer_attack_nets(pl_df),
+        )
+        (cache / "goalie_stats.json").write_text(json.dumps(g_stats, indent=2))
+        for tm in ("AWAY", "HOME"):
+            gt = g_stats["teams"].get(tm, {})
+            print(
+                f"  G goalie {tm}: faced={gt.get('shots_faced')} GA={gt.get('goals_against')} "
+                f"depth={gt.get('avg_crease_depth_ft')}ft lat={gt.get('avg_lateral_to_shot_ft')}ft "
+                f"scr/sh={gt.get('avg_screens_per_shot')} skate={gt.get('total_skate_ft')}ft ppt={gt.get('post_to_post_moves')}",
+                flush=True,
+            )
+    except Exception as e:
+        print(f"GOALIE_STATS_SKIPPED: {e}", flush=True)
+
     # Play-log / CI path: events + analytics (+ refined puck) — skip stick redetect / overlay encode.
     if args.skip_render:
         print(f"SKIP_RENDER_DONE: events={len(events_df)} → {cache}", flush=True)
