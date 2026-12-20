@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       share_url:
-        description: Listing URL (share.google) OR a direct hockeyreplays game-page URL (…/team-a-team-b-mm-dd-yyyy/) — a game-page URL pins one game forever, immune to listing shifts.
+        description: share.google or hockeyreplays listing URL. To pin one game on a shifting listing, ALSO set q to its URL-slug fragment (e.g. canadiens-minnesota-wild-nhl-regular-season-full-game-replay-december-19-2026).
         required: true
         default: "https://share.google/y9MTiEiw6P0YHWzkG"
         type: string
@@ -43,7 +43,7 @@ on:
         default: "360"
         type: string
       q:
-        description: Optional title/URL-slug substring filter applied before indexing — use a unique slug fragment (e.g. utah-mammoth-12-17) to pin a game on a shifting listing.
+        description: "Title/URL-slug substring filter applied before indexing. Drift-proof pin — q=<away>-<home>-nhl-regular-season-full-game-replay-<month>-<day>-<year> (unique per game; a team plays once per day)."
         required: false
         default: ""
         type: string

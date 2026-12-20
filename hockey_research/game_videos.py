@@ -279,6 +279,18 @@ def build_plan(
         # a transient 502 on /links was killing whole segments last run
         j["source"] = meta.get("video_source") or ""
         j["page_url"] = meta.get("page_url") or ""
+        if "@" not in j["title"]:
+            print(
+                f"WARNING {j['key']}: title {j['title']!r} lacks 'Away @ Home' — "
+                "wrong link resolved; check share_url/q/index",
+                file=sys.stderr, flush=True,
+            )
+        if j["source"] and j["source"] == j["page_url"]:
+            print(
+                f"WARNING {j['key']}: video_source equals page_url — "
+                "video may not have resolved to an embed",
+                file=sys.stderr, flush=True,
+            )
         print(
             f"{j['key']} {j['duration']:.0f}s parts={j['parts']} {j['title']}",
             file=sys.stderr,
