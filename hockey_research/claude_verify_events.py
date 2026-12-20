@@ -128,7 +128,8 @@ def call_ollama(prompt: str, model: str, system: str = "") -> str:
             "prompt": full_prompt,
             "stream": False,
             "think": False,
-            "options": {"temperature": 0, "num_ctx": 8192},
+            "keep_alive": "30m",
+            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 2048},
         }
     ).encode()
     req = urllib.request.Request(

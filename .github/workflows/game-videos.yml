@@ -242,7 +242,7 @@ jobs:
         if: inputs.intel_backend == 'ollama'
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
-          (ollama serve > /tmp/ollama.log 2>&1 &)
+          (OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve > /tmp/ollama.log 2>&1 &)
           sleep 3
           ollama pull "${{ inputs.ollama_model }}"
       - name: Merge this game's detected events
