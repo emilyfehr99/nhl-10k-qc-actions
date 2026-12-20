@@ -128,14 +128,14 @@ def call_ollama(prompt: str, model: str, system: str = "") -> str:
             "prompt": full_prompt,
             "stream": False,
             "think": False,
-            "options": {"temperature": 0, "num_ctx": 16384},
+            "options": {"temperature": 0, "num_ctx": 8192},
         }
     ).encode()
     req = urllib.request.Request(
         "http://localhost:11434/api/generate", data=body,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    with urllib.request.urlopen(req, timeout=900) as resp:
         return json.loads(resp.read())["response"]
 
 
@@ -308,7 +308,7 @@ def main() -> int:
         rows = rows[: args.limit]
 
     model = args.model or (
-        "huihui_ai/qwen3.5-abliterated:2B" if args.backend == "ollama"
+        "qwen3:1.7b" if args.backend == "ollama"
         else OPENAI_COMPAT_PROVIDERS[args.backend][2] if args.backend in OPENAI_COMPAT_PROVIDERS
         else "claude-haiku-4-5"
     )

@@ -25,7 +25,7 @@ on:
       ollama_model:
         description: Ollama model tag when backend=ollama (runs free on the runner CPU)
         required: false
-        default: "qwen3:4b"
+        default: "qwen3:1.7b"
         type: string
       games:
         description: Comma-separated game keys, or "all"

@@ -71,7 +71,7 @@ on:
       ollama_model:
         description: Ollama model tag when intel_backend=ollama
         required: true
-        default: "qwen3:4b"
+        default: "qwen3:1.7b"
         type: string
       intel_max_calls:
         description: Max LLM calls per game for intel+audit (0 = unlimited)
@@ -208,7 +208,7 @@ jobs:
     needs: [list, model]
     if: ${{ always() && needs.list.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
       models: read

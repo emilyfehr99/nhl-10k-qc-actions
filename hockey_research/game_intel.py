@@ -264,8 +264,8 @@ def goalie_narrative(stats: dict, backend: str, model: str) -> dict:
     prompt = "Measured goalie features:\n" + json.dumps(stats, indent=2)
     try:
         text = call_backend(prompt, backend, model, system=GOALIE_PROMPT)
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        data = json.loads(m.group(0)) if m else {}
+        start = text.find("{")
+        data, _ = json.JSONDecoder().raw_decode(text[start:]) if start >= 0 else ({}, 0)
         return data if isinstance(data, dict) else {}
     except Exception as e:
         print(f"goalie narrative failed: {e}", file=sys.stderr)
@@ -432,7 +432,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.model:
-        args.model = ("qwen3:4b" if args.backend == "ollama"
+        args.model = ("qwen3:1.7b" if args.backend == "ollama"
                       else VISION_MODELS.get(args.backend, "openai/gpt-4o-mini"))
 
     rows = load_events(args.events)
