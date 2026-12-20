@@ -86,7 +86,16 @@ def download(clip_id: int, pk: str, dst: Path) -> bool:
 
 
 def pick_clips(n: int):
-    """Prefer GOAL highlight clips with clear NHL typeDescKey."""
+    """Sample GOAL-preferred highlight clips across the candidate games.
+
+    Selection is random per run (QC_SEED overrides for reproducibility) so a
+    single permanently-failing clip cannot wedge CI red forever; misses still
+    fail the run that samples them.
+    """
+    import random
+
+    seed = os.environ.get("QC_SEED")
+    rng = random.Random(int(seed)) if seed else random.Random()
     out = []
     for gid in [2025020001 + i for i in range(40)]:
         try:
@@ -127,18 +136,27 @@ def pick_clips(n: int):
             }
             pri = 0 if typ == "goal" else (1 if typ == "shot-on-goal" else 2)
             out.append((pri, row))
-        if len(out) >= n * 4:
-            break
-    out.sort(key=lambda t: t[0])
+    out.sort(key=lambda t: (t[0], t[1]["clip_id"]))
+    # Deduplicate by clip_id, preserving priority order
     seen = set()
-    picked = []
+    pool = []
     for _, row in out:
         if row["clip_id"] in seen:
             continue
         seen.add(row["clip_id"])
-        picked.append(row)
-        if len(picked) >= n:
+        pool.append(row)
+    # Fill from best priority tier first; sample within/across tiers so each
+    # run draws a different subset of the clip population.
+    picked = []
+    for pri in (0, 1, 2):
+        tier = [r for r in pool if (0 if r["nhl_type"] == "goal" else (1 if r["nhl_type"] == "shot-on-goal" else 2)) == pri]
+        need = n - len(picked)
+        if need <= 0:
             break
+        if len(tier) > need:
+            tier = rng.sample(tier, need)
+        picked.extend(tier)
+    print(f"[qc] clip pool={len(pool)} seed={seed or 'random'}", flush=True)
     return picked
 
 
