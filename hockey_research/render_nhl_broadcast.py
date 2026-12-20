@@ -70,16 +70,20 @@ def _apply_continuous_puck_belief(
         for k, v in res_map.items():
             if v is not None and np.isfinite(float(v)):
                 res_clean[int(k)] = float(v)
-    belief = PB.run_puck_belief(
-        pk_seed,
-        players_df=pl_df if pl_df is not None and len(pl_df) else None,
-        sticks_by_frame=sticks_by_frame or {},
-        H_i2f_map=H_i2f_map or {},
-        frame_wh=frame_wh,
-        fps=float(fps),
-        attack_gx=agx,
-        res_map=res_clean or None,
-    )
+    try:
+        belief = PB.run_puck_belief(
+            pk_seed,
+            players_df=pl_df if pl_df is not None and len(pl_df) else None,
+            sticks_by_frame=sticks_by_frame or {},
+            H_i2f_map=H_i2f_map or {},
+            frame_wh=frame_wh,
+            fps=float(fps),
+            attack_gx=agx,
+            res_map=res_clean or None,
+        )
+    except Exception as e:
+        print(f"PUCK_BELIEF FAILED: {e} — keeping raw detections", flush=True)
+        return pk_df
     if belief is None or not len(belief):
         return pk_df
     out = PB.merge_belief_with_detections(pk_df, belief)
@@ -420,9 +424,11 @@ def main() -> None:
         pk_w = str(pk_path)
         pb_w = WEIGHTS / "trained_kaggle/puck_blade_temporal_v1.pt"
         det_imgsz = 640 if args.fast else 960
-        if args.fast:
+        if args.puck_imgsz:
+            pk_imgsz = int(args.puck_imgsz)
+        elif args.fast:
             # 480p source: 960-wide puck inference was 309 ms/frame vs 147 ms at 640.
-            pk_imgsz = min(pk_imgsz, args.puck_imgsz or 640)
+            pk_imgsz = min(pk_imgsz, 640)
         seg_every = 6 if args.fast else 4
         rf_every = 8 if args.fast else 4
 
