@@ -1,0 +1,50 @@
+{
+  "run_id": "50657752565",
+  "run_url": "https://github.com/emilyfehr99/nhl-10k-qc-actions/actions/runs/50657752565",
+  "games_total": 1,
+  "games_ok": 0,
+  "segments_missing": 1,
+  "games": [
+    {
+      "game": "p1i0",
+      "title": "Teams",
+      "home": "HOME",
+      "away": "AWAY",
+      "segments_total": 1,
+      "segments_missing": [
+        "p1i0s00"
+      ],
+      "clips_found": 0,
+      "combined_ok": false,
+      "output": "",
+      "run_id": "50657752565",
+      "verification": {
+        "events": 0,
+        "verdicts": {},
+        "output": "events_verified.csv",
+        "model": "qwen3:1.7b",
+        "backend": "ollama"
+      },
+      "intel": {
+        "plays": 0,
+        "grades": {
+          "mean": null,
+          "distribution": {
+            "1": 0,
+            "2": 0,
+            "3": 0,
+            "4": 0,
+            "5": 0
+          },
+          "key_moments": 0
+        },
+        "visual_audit": {
+          "audited": 0,
+          "verdicts": {},
+          "skipped": "backend ollama has no chat API"
+        }
+      }
+    }
+  ],
+  "ai_qc_notes": "unavailable: Expecting value: line 1 column 1 (char 0)"
+}
