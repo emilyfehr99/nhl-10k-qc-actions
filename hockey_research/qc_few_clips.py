@@ -322,6 +322,9 @@ def main():
             "--out", str(out_mp4),
             "--out-width", str(OUT_W),
             "--fast",
+            # QC exists to measure quality: keep the puck net at full res so
+            # crease/goal-mouth tracks aren't lost to the fast-mode 640 cap.
+            "--puck-imgsz", "960",
         ]
         if SKIP_RENDER:
             cmd.append("--skip-render")

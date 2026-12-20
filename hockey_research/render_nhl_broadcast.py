@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import subprocess
 import sys
 import warnings
@@ -90,7 +91,8 @@ def _apply_continuous_puck_belief(
 def _infer_model(path: str | Path, imgsz: int):
     """OpenVINO on Linux CPU. Measured faster than PyTorch for these YOLO weights."""
     path = Path(path)
-    if sys.platform != "linux" or torch.cuda.is_available() or not path.is_file():
+    if (sys.platform != "linux" or torch.cuda.is_available() or not path.is_file()
+            or os.environ.get("HOCKEY_NO_OPENVINO")):
         return YOLO(str(path))
     ov_dir = path.with_name(path.stem + "_openvino_model")
     try:
@@ -354,6 +356,8 @@ def main() -> None:
         help="Speed path: skip COCO person fill, thinner RF/seg cadence, smaller det imgsz (≈2–3× detect)",
     )
     ap.add_argument("--skip-sticks", action="store_true", help="Skip shaft/blade YOLO. Players, puck, and the play log still run.")
+    ap.add_argument("--puck-imgsz", type=int, default=0,
+                    help="Override puck-model imgsz cap in --fast mode (0 = 640 default). QC raises this: goals need the puck at the crease.")
     args = ap.parse_args()
     if not torch.cuda.is_available():
         cv2.setNumThreads(1)
@@ -418,7 +422,7 @@ def main() -> None:
         det_imgsz = 640 if args.fast else 960
         if args.fast:
             # 480p source: 960-wide puck inference was 309 ms/frame vs 147 ms at 640.
-            pk_imgsz = min(pk_imgsz, 640)
+            pk_imgsz = min(pk_imgsz, args.puck_imgsz or 640)
         seg_every = 6 if args.fast else 4
         rf_every = 8 if args.fast else 4
 
