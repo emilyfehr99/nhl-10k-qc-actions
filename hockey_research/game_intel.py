@@ -50,14 +50,15 @@ with rink coordinates in feet (x=-100..100 goal line to goal line, y=-25..25
 boards). Events can be wrong or missing — use geometry and sequence logic.
 
 For each play return ONE JSON object:
-{"i": <play index>, "grade": <1-5 integer>, "kind": "<breakout|cycle|rush|defensive_stand|special_teams|scramble|other>",
+{"i": <play index>, "grade": <1-5 integer advisory>, "kind": "<breakout|cycle|rush|defensive_stand|special_teams|scramble|other>",
  "key_moment": <true|false>, "summary": "<<=140 char broadcast-style read>",
- "flags": ["<suspicious detector artifact or hockey insight, if any>"]}
+ "flags": ["short string", ...]}
 
 Rules:
-- grade 5 = clear scoring chance / excellent play; 1 = turnover leading to grade-A chance against.
+- kind: classify the sequence shape (breakout = D-zone exit to O-zone entry; cycle = sustained O-zone possession; rush = fast O-zone entry; defensive_stand = contained in own zone).
 - key_moment=true only for goals, HD scoring chances, or game-swinging turnovers.
-- flags: note contested exits miscounted as clean, impossible sequences, or standout individual effort.
+- flags: empty list if nothing notable; otherwise short strings noting contested exits miscounted as clean, impossible sequences, or standout individual effort.
+- grade is advisory only — a deterministic grade is computed separately; still give your best 1-5 read.
 - Respond ONLY with a JSON array, one object per input play, same order.
 """
 
@@ -159,11 +160,54 @@ def _event_tok(r: dict) -> str:
 
 def play_text(play: dict) -> str:
     evs = play["events"]
-    head = f"PLAY {play['i']} seg={play['seg']} t={play['t0']:.0f}-{play['t1']:.0f}s"
+    teams = sorted({str(e.get("team") or "") for e in evs if e.get("team")})
+    head = (f"PLAY {play['i']} seg={play['seg']} "
+            f"t={play['t0']:.0f}-{play['t1']:.0f}s dur={play['t1'] - play['t0']:.0f}s "
+            f"n={len(evs)} teams={','.join(teams) or '-'}")
     toks = " | ".join(_event_tok(e) for e in evs[:14])
     if len(evs) > 14:
         toks += f" | ...+{len(evs) - 14}"
     return f"{head}\n  {toks}"
+
+
+def heuristic_grade(play: dict) -> tuple[int, bool]:
+    """Deterministic play grade (1-5) + key_moment flag from event content.
+
+    Small local LLMs anchor to extremes on absolute scoring tasks, so the
+    grade is computed here; the LLM only supplies kind/summary/flags.
+    Scale: 5=goal, 4=HD chance (xG>=0.18 or SOG w/ xG>=0.10), 3=shot/possession
+    progress, 2=routine or negative-but-contained (giveaway/intercept,
+    contested exit), 1=reserved for confirmed disaster (unused: we cannot
+    see the grade-A chance against in event data alone).
+    """
+    evs = play["events"]
+    names = {str(e.get("event") or "") for e in evs}
+    if "GOAL" in names:
+        return 5, True
+    best_xg, saw_shot, saw_sog = 0.0, False, False
+    bad_turnover = contested = False
+    for e in evs:
+        ev, sub = str(e.get("event") or ""), str(e.get("subtype") or "")
+        meta = str(e.get("meta") or "")
+        if ev == "SHOT_ATTEMPT":
+            saw_shot = True
+            if "SOG" in sub or "SOG" in meta:
+                saw_sog = True
+            m = re.search(r"xG=([0-9.]+)", meta)
+            if m:
+                best_xg = max(best_xg, float(m.group(1)))
+        elif ev == "TURNOVER" and sub in ("GIVEAWAY", "TAKEAWAY", "PASS_INTERCEPT"):
+            bad_turnover = True
+        if "contested=" in meta:
+            contested = True
+    if best_xg >= 0.18 or (saw_sog and best_xg >= 0.10):
+        return 4, True
+    if saw_shot or saw_sog:
+        return 3, best_xg >= 0.10
+    if bad_turnover or contested:
+        return 2, False
+    progressed = bool(names & {"ZONE_ENTRY", "ZONE_EXIT", "PASS_COMPLETE", "CARRY"})
+    return (3 if progressed and len(evs) >= 3 else 2), False
 
 
 def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 20,
@@ -196,24 +240,30 @@ def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 2
         by_i = {v.get("i"): v for v in verdicts if isinstance(v, dict)}
         for p in batch:
             v = by_i.get(p["i"], {})
+            grade, km = heuristic_grade(p)
+            flags = [str(f)[:80] for f in (v.get("flags") or [])
+                     if isinstance(f, str) and "detector artifact or hockey insight" not in f]
             results.append({
                 "play": p["i"], "seg": p["seg"], "t0": round(p["t0"], 1), "t1": round(p["t1"], 1),
                 "n_events": len(p["events"]),
-                "grade": v.get("grade"), "kind": v.get("kind", ""),
-                "key_moment": bool(v.get("key_moment")),
+                "grade": grade, "llm_grade": v.get("grade"), "kind": v.get("kind", ""),
+                "key_moment": km or bool(v.get("key_moment")),
                 "summary": (v.get("summary") or "")[:200],
-                "flags": v.get("flags") or [],
+                "flags": flags,
             })
         if (bi + 1) % 5 == 0:
             print(f"  graded {bi + 1}/{len(batches)} play batches", file=sys.stderr)
-    # Plays beyond the call budget get null grades rather than being dropped.
+    # Plays beyond the call budget still get deterministic grades; the LLM
+    # fields stay empty and the flag notes why.
     graded_ids = {r["play"] for r in results}
     for p in plays:
         if p["i"] not in graded_ids:
+            grade, km = heuristic_grade(p)
             results.append({
                 "play": p["i"], "seg": p["seg"], "t0": round(p["t0"], 1), "t1": round(p["t1"], 1),
-                "n_events": len(p["events"]), "grade": None, "kind": "", "key_moment": False,
-                "summary": "", "flags": ["ungraded: call budget exhausted"],
+                "n_events": len(p["events"]), "grade": grade, "llm_grade": None, "kind": "",
+                "key_moment": km, "summary": "",
+                "flags": ["ungraded: call budget exhausted"],
             })
     results.sort(key=lambda r: r["play"])
     return results, calls

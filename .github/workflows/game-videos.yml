@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       share_url:
-        description: share.google or listing URL
+        description: Listing URL (share.google) OR a direct hockeyreplays game-page URL (…/team-a-team-b-mm-dd-yyyy/) — a game-page URL pins one game forever, immune to listing shifts.
         required: true
         default: "https://share.google/y9MTiEiw6P0YHWzkG"
         type: string
@@ -43,7 +43,7 @@ on:
         default: "360"
         type: string
       q:
-        description: Optional title filter
+        description: Optional title/URL-slug substring filter applied before indexing — use a unique slug fragment (e.g. utah-mammoth-12-17) to pin a game on a shifting listing.
         required: false
         default: ""
         type: string
