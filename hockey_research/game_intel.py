@@ -238,11 +238,14 @@ def grade_plays(plays: list[dict], backend: str, model: str, batch_size: int = 2
                 print(f"play batch {bi} failed: {e}", file=sys.stderr)
                 verdicts = []
         by_i = {v.get("i"): v for v in verdicts if isinstance(v, dict)}
+        llm_down = not verdicts  # whole batch failed -> flag plays honestly
         for p in batch:
             v = by_i.get(p["i"], {})
             grade, km = heuristic_grade(p)
             flags = [str(f)[:80] for f in (v.get("flags") or [])
                      if isinstance(f, str) and "detector artifact or hockey insight" not in f]
+            if llm_down:
+                flags.append("llm_unavailable: batch failed")
             results.append({
                 "play": p["i"], "seg": p["seg"], "t0": round(p["t0"], 1), "t1": round(p["t1"], 1),
                 "n_events": len(p["events"]),
