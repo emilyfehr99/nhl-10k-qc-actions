@@ -730,6 +730,11 @@ def main() -> None:
 
         track_team = {}
         track_L_med: dict[int, float] = {}
+        track_amb: dict[int, bool] = {}
+        team_axis = RT.fit_team_lab_axis(sk_pts / np.array([2.2, 1.0, 1.0], dtype=np.float32))
+        if team_axis is not None:
+            print(f"TEAM LAB AXIS: w={team_axis['w'].tolist()} fisher={team_axis['fisher']:.1f} "
+                  f"home={team_axis['home_c'].round(0).tolist()} away={team_axis['away_c'].round(0).tolist()}")
         for tid, labs_all in track_labs_all.items():
             if np.mean([r == 6 for r in track_roles[tid]]) > 0.5:
                 track_team[tid] = "REF"
@@ -738,6 +743,11 @@ def main() -> None:
                 L_med = float(med_v[0]) / 2.2
                 a_med = float(med_v[1])
                 track_L_med[tid] = L_med
+                if team_axis is not None:
+                    s = RT.lab_axis_score(L_med, a_med, float(med_v[2]), team_axis)
+                    track_team[tid] = "HOME" if s >= 0.0 else "AWAY"
+                    track_amb[tid] = abs(s) < 0.56
+                    continue
                 # Hard L gate outside mid band; in-band use L+a score (avoid L-weighted Euclidean bias)
                 # HOME side of L_mid is dynamic: whiter (home) cluster is usually high-L,
                 # but dark-home alternates flip the direction.
@@ -826,7 +836,7 @@ def main() -> None:
                         continue
                     rf_team_by_tid[tid] = rf_tm
                     L_med = track_L_med.get(tid, L_mid)
-                    lab_amb = abs(L_med - L_mid) < amb
+                    lab_amb = track_amb.get(tid, abs(L_med - L_mid) < amb)
                     if rf_tm != track_team[tid] and (lab_amb or margin >= 0.67):
                         track_team[tid] = rf_tm
                         n_flip += 1

@@ -301,3 +301,32 @@ def test_playlog_card_is_a_small_sprite_and_caches():
 def test_classify_pass_never_dtd_in_attacking_oz():
     # Belt: even if in_dz logic regresses, emit path remaps OZ laterals away from D_TO_D
     assert EV._classify_pass(-76.0, 3.0, -77.0, 18.0, 15.0, attack_gx=-89.0) != "D_TO_D_PASS"
+
+
+def _gold_vs_white(n: int = 200, seed: int = 0) -> pd.DataFrame:
+    """NYI@PIT: PIT gold alternates (HOME, b≈165) vs NYI white (AWAY, b≈127); both spread
+    widely in L from lighting, so the L-weighted split cuts lit vs shaded instead of teams."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for tm, b in (("HOME", 165.0), ("AWAY", 127.0)):
+        for i in range(n):
+            rows.append({"frame": i, "track_id": (1 if tm == "HOME" else 2) * 100 + i % 5, "role_cid": 4,
+                         "team": "HOME" if i % 2 else "AWAY", "true": tm,
+                         "L": float(rng.uniform(75.0, 165.0)),
+                         "a": 135.5 + rng.normal(0, 2), "b_lab": b + rng.normal(0, 6), "max_iou": 0.0})
+    return pd.DataFrame(rows)
+
+
+def test_team_lab_axis_separates_gold_from_white():
+    df = _gold_vs_white()
+    ax = RT.fit_team_lab_axis(df[["L", "a", "b_lab"]].to_numpy(dtype=np.float64))
+    assert ax is not None and ax["home_c"][2] > ax["away_c"][2] + 25
+    out = RT.reclassify_teams_by_lab(df)
+    assert (out["team"] == out["true"]).mean() >= 0.98
+
+
+def test_team_lab_axis_keeps_default_for_dark_vs_white():
+    rng = np.random.default_rng(1)
+    pts = np.vstack([np.column_stack([rng.normal(55, 8, 200), rng.normal(140, 3, 200), rng.normal(120, 3, 200)]),
+                     np.column_stack([rng.normal(150, 8, 200), rng.normal(132, 3, 200), rng.normal(126, 3, 200)])])
+    assert RT.fit_team_lab_axis(pts) is None

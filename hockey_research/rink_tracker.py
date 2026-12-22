@@ -192,6 +192,59 @@ def split_home_away_centers(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray
     return centers[1 - away_i], centers[away_i]
 
 
+TEAM_LAB_WEIGHTS = ((2.2, 1.0, 1.0), (1.0, 1.0, 1.0), (0.5, 1.0, 1.0))
+
+
+def _kmeans2(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    import cv2
+    _, lab, c = cv2.kmeans(
+        X.astype(np.float32), 2, None,
+        (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.1), 8, cv2.KMEANS_PP_CENTERS,
+    )
+    return lab.ravel(), c.astype(np.float64)
+
+
+def fit_team_lab_axis(pts_lab: np.ndarray, min_agree: float = 0.90) -> dict | None:
+    """Best-separated 2-team Lab split, or None when the default L-weighted split already agrees.
+
+    The default [2.2L, a, b] split assumes dark vs white jerseys. Color-on-white (PIT gold vs
+    NYI white) differs in b, not L: the L-weighted split cuts lit vs shaded players (Fisher 2.9)
+    while [0.5L, a, b] separates gold from white (Fisher 8.8). Pick the max-Fisher weighting;
+    switch only when its partition disagrees with the default one.
+    """
+    pts = np.asarray(pts_lab, dtype=np.float64)
+    if len(pts) < 30:
+        return None
+    fits = []
+    for w in TEAM_LAB_WEIGHTS:
+        wv = np.asarray(w)
+        X = pts * wv
+        lab, c = _kmeans2(X)
+        if min(np.bincount(lab, minlength=2)) < 5:
+            fits.append((0.0, wv, lab, c))
+            continue
+        u = (c[0] - c[1]) / (np.linalg.norm(c[0] - c[1]) + 1e-9)
+        p = X @ u
+        p0, p1 = p[lab == 0], p[lab == 1]
+        fits.append(((p0.mean() - p1.mean()) ** 2 / (p0.var() + p1.var() + 1e-9), wv, lab, c))
+    best = max(fits, key=lambda f: f[0])
+    agree = float(np.mean(best[2] == fits[0][2]))
+    if max(agree, 1.0 - agree) >= min_agree:
+        return None
+    F, wv, _, c = best
+    home_c, away_c = split_home_away_centers(c / wv)
+    return {"w": wv, "home_c": home_c, "away_c": away_c, "fisher": float(F)}
+
+
+def lab_axis_score(L: float, a: float, b: float, ax: dict) -> float:
+    """Signed position on the HOME-AWAY axis: +1 at the HOME center, -1 at AWAY, 0 at the midpoint."""
+    w = ax["w"]
+    h, aw = ax["home_c"] * w, ax["away_c"] * w
+    d = h - aw
+    x = np.array([L, a, b], dtype=np.float64) * w
+    return float(2.0 * np.dot(x - 0.5 * (h + aw), d) / (np.dot(d, d) + 1e-9))
+
+
 def _lab_team_from_centers(
     L: float, a: float, b: float,
     home_c: np.ndarray, away_c: np.ndarray,
@@ -236,6 +289,17 @@ def reclassify_teams_by_lab(df: pd.DataFrame) -> pd.DataFrame:
         a_col.fillna(128.0).to_numpy(dtype=np.float64),
         b_col.fillna(128.0).to_numpy(dtype=np.float64),
     ]).astype(np.float32)
+    ax = fit_team_lab_axis(pts / np.array([2.2, 1.0, 1.0], dtype=np.float32))
+    if ax is not None:
+        sc = [lab_axis_score(float(L), float(a), float(b), ax) for L, a, b in pts / np.array([2.2, 1.0, 1.0])]
+        new_teams = ["HOME" if s >= 0.0 else "AWAY" for s in sc]
+        if "rf_team" in out.columns:
+            rf = out.loc[mask, "rf_team"].astype(str).to_numpy()
+            for i, (s, tm_rf) in enumerate(zip(sc, rf)):
+                if tm_rf in ("HOME", "AWAY") and abs(s) < 0.56:
+                    new_teams[i] = tm_rf
+        out.loc[mask, "team"] = new_teams
+        return out
     try:
         import cv2
         _, _, centers = cv2.kmeans(
@@ -696,6 +760,23 @@ def track_players_rink_space(
         lab_df = pd.DataFrame(lab_rows)
         # Fit global centers once, then classify each track by its median Lab
         sk = lab_df
+        ax = fit_team_lab_axis(sk[["L", "a", "b_lab"]].to_numpy(dtype=np.float64))
+        if ax is not None:
+            n_flip = 0
+            for ti, tr in enumerate(tracks):
+                if tr.team == "REF" or int(getattr(tr, "role", 0) or 0) == 3:
+                    continue
+                g = lab_df[lab_df["track_id"] == ti]
+                if len(g) < 3:
+                    continue
+                s = float(np.median([lab_axis_score(r.L, r.a, r.b_lab, ax) for r in g.itertuples()]))
+                new_tm = "HOME" if s >= 0.0 else "AWAY"
+                if new_tm != tr.team:
+                    n_flip += 1
+                    tr.team = new_tm
+                    for r in tr.history:
+                        r["team"] = new_tm
+            return n_flip
         pts = np.column_stack([2.2 * sk["L"], sk["a"], sk["b_lab"]]).astype(np.float32)
         try:
             import cv2
