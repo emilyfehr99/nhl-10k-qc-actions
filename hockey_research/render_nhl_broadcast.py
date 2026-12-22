@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 import warnings
 from collections import Counter
 from pathlib import Path
@@ -121,8 +122,25 @@ def _apply_continuous_puck_belief(
     return out
 
 
+def _bench_model(m, imgsz: int, n: int = 3) -> float:
+    """Median seconds per 2-frame batch on a synthetic 720p frame (after warmup)."""
+    fr = np.random.default_rng(0).integers(0, 255, (720, 1280, 3), dtype=np.uint8)
+    m.predict([fr, fr], imgsz=int(imgsz), device="cpu", verbose=False)
+    ts = []
+    for _ in range(n):
+        t0 = time.perf_counter()
+        m.predict([fr, fr], imgsz=int(imgsz), device="cpu", verbose=False)
+        ts.append(time.perf_counter() - t0)
+    return float(np.median(ts))
+
+
 def _infer_model(path: str | Path, imgsz: int):
-    """OpenVINO on Linux CPU. Measured faster than PyTorch for these YOLO weights."""
+    """Fastest CPU backend for this host: OpenVINO vs PyTorch, measured on the runner.
+
+    OpenVINO throughput varies ~6x across hosted-runner CPU hosts (same clip,
+    same wheels: 515s on one host, >1800s timeout on another), so the backend
+    is chosen by a per-process micro-benchmark instead of assumed.
+    """
     path = Path(path)
     if (sys.platform != "linux" or torch.cuda.is_available() or not path.is_file()
             or os.environ.get("HOCKEY_NO_OPENVINO")):
@@ -133,8 +151,11 @@ def _infer_model(path: str | Path, imgsz: int):
             print(f"OPENVINO EXPORT {path.name} imgsz={imgsz}", flush=True)
             YOLO(str(path)).export(format="openvino", imgsz=int(imgsz), dynamic=False)
         if any(ov_dir.glob("*.xml")):
-            print(f"OPENVINO {path.name}", flush=True)
-            return YOLO(str(ov_dir))
+            ov_m, pt_m = YOLO(str(ov_dir)), YOLO(str(path))
+            t_ov, t_pt = _bench_model(ov_m, imgsz), _bench_model(pt_m, imgsz)
+            use_ov = t_ov <= t_pt
+            print(f"OPENVINO {path.name} bench ov={t_ov:.3f}s pt={t_pt:.3f}s -> {'ov' if use_ov else 'pt'}", flush=True)
+            return ov_m if use_ov else pt_m
     except Exception as e:
         print(f"OPENVINO FALLBACK {path.name}: {e}", flush=True)
     return YOLO(str(path))
