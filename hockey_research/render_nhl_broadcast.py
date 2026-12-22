@@ -396,6 +396,221 @@ class _ClipFrames:
                 yield k, fr
 
 
+def _mask_centroids(mask: np.ndarray, min_area: int = 400, dilate: int = 5) -> list[tuple[float, float]]:
+    """Centroids of connected components in a binary seg mask (image px)."""
+    if mask is None:
+        return []
+    m = (np.asarray(mask) > 0).astype(np.uint8)
+    if m.sum() < min_area:
+        return []
+    if dilate > 1:
+        m = cv2.dilate(m, np.ones((dilate, dilate), np.uint8))
+    n, _lab, stats, cents = cv2.connectedComponentsWithStats(m, 8)
+    return [(float(cents[i][0]), float(cents[i][1])) for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= min_area]
+
+
+def _best_puck_px(dets: list | None) -> tuple[float, float, float] | None:
+    """Highest-confidence puck px det, preferring specialist model tags."""
+    if not dets:
+        return None
+    spec = [d for d in dets if len(d) >= 4 and d[3] in ("v2", "pk", "ha")]
+    pool = spec or [d for d in dets if len(d) >= 3]
+    if not pool:
+        return None
+    best = max(pool, key=lambda d: d[2])
+    return (float(best[0]), float(best[1]), float(best[2])) if best[2] >= 0.15 else None
+
+
+def _synthesize_net_region_goals(
+    events_df: pd.DataFrame,
+    shots: list,
+    f_indices: list,
+    H_i2f_map: dict,
+    seg_cache: dict,
+    raw_puck_dets: dict,
+    raw_players_per_k: dict,
+    home_c,
+    away_c,
+    L_mid,
+    amb,
+    fps_in: float,
+    fw: float,
+    fh: float,
+) -> list[dict]:
+    """Image-space GOAL synthesis for shots with no homography (replay / alt angles).
+
+    Broadcast replays of a goal often run on camera angles where PTZ-BA and the
+    feature homography fallback both fail, so the puck never gets rink coords and
+    the goal is invisible to detect_events. The Goal/GoalZone CVFH masks still
+    localize the net in image space, and raw puck/player detections still exist —
+    so detect the puck entering the net region directly in pixels.
+
+    Conservative gates: shot must be ~fully uncalibrated, net must be confirmed
+    by a nearby GoalZone mask, puck must approach from outside and persist near
+    the net, and a Lab-classified skater majority near the net supplies the team.
+    Emits at most ONE synthesized GOAL (plus a paired SHOT_ATTEMPT) per clip —
+    replays can show the same goal twice, and live-detected goals suppress this
+    path entirely at the call site.
+    """
+    import rink_tracker as RT
+
+    if home_c is None or away_c is None or L_mid is None or amb is None:
+        return []
+    if "event" in events_df.columns and bool((events_df["event"] == "GOAL").any()):
+        return []
+
+    R_IN = 0.040 * fw          # ~51px at 1280w: puck center inside net blob
+    R_APPROACH = 0.065 * fw    # must have been beyond this (~83px) recently
+    VOTE_R = 0.21 * fw         # ~269px: skaters this close to net vote on team
+    MAX_NET_GAP_S = 0.6        # net pos valid only near a seg observation
+    APPROACH_WINDOW_S = 3.0
+
+    candidates: list[dict] = []
+    for s_idx, (sa, sb) in enumerate(shots):
+        fidxs = [f_indices[k] for k in range(sa, sb)]
+        h_ok = sum(1 for f in fidxs if H_i2f_map.get(f) is not None)
+        if h_ok >= max(1, int(0.20 * len(fidxs))):
+            continue  # calibrated shot — normal path owns it
+
+        # Net observations on seg frames, confirmed by GoalZone proximity.
+        seg_obs: list[tuple[int, list[tuple[float, float]]]] = []
+        for k in range(sa, sb):
+            sc = seg_cache.get(k)
+            if not sc:
+                continue
+            masks = sc.get("raw_masks") or {}
+            gm, zm = masks.get("Goal"), masks.get("GoalZone")
+            cents = _mask_centroids(gm, min_area=500)
+            if not cents:
+                continue
+            zcents = _mask_centroids(zm, min_area=300)
+            kept = [c for c in cents if any(math.hypot(c[0] - z[0], c[1] - z[1]) < 0.11 * fw for z in zcents)] if zcents else cents
+            if kept:
+                seg_obs.append((k, kept))
+        if len(seg_obs) < 3:
+            continue
+
+        # Link centroids across seg frames into per-net tracks (nearest < 0.16*fw).
+        tracks: list[list[tuple[int, float, float]]] = []
+        link_r = 0.16 * fw
+        for k, cents in seg_obs:
+            used = set()
+            for ti, tr in enumerate(tracks):
+                lx, ly = tr[-1][1], tr[-1][2]
+                best_i, best_d = -1, link_r
+                for i, c in enumerate(cents):
+                    if i in used:
+                        continue
+                    d = math.hypot(c[0] - lx, c[1] - ly)
+                    if d < best_d:
+                        best_i, best_d, best_c = i, d, c
+                if best_i >= 0:
+                    tracks[ti].append((k, cents[best_i][0], cents[best_i][1]))
+                    used.add(best_i)
+            for i, c in enumerate(cents):
+                if i not in used:
+                    tracks.append([(k, c[0], c[1])])
+        tracks = [tr for tr in tracks if len(tr) >= 3]
+        if not tracks:
+            continue
+
+        # Scan sampled frames; net pos = nearest track obs within MAX_NET_GAP_S.
+        for tr in tracks:
+            obs = {k: (x, y) for k, x, y in tr}
+            obs_ks = sorted(obs)
+            hist: list[tuple[float, float]] = []  # (t, dist) for approach check
+            entry: dict | None = None
+            persisted = False
+            for k in range(sa, sb):
+                pk = _best_puck_px(raw_puck_dets.get(k))
+                if pk is None:
+                    continue
+                # nearest obs in time
+                k_near = min(obs_ks, key=lambda ok: abs(ok - k))
+                if abs(f_indices[k] - f_indices[k_near]) / fps_in > MAX_NET_GAP_S:
+                    continue
+                nx, ny = obs[k_near]
+                d = math.hypot(pk[0] - nx, pk[1] - ny)
+                t = f_indices[k] / fps_in
+                if entry is not None:
+                    # persistence: still near net on a later det within ~0.8s
+                    if t - entry["t"] > 0.8:
+                        break
+                    if d < 0.075 * fw:
+                        persisted = True
+                        break
+                    continue
+                hist.append((t, d))
+                hist = [h for h in hist if t - h[0] <= APPROACH_WINDOW_S]
+                if d < R_IN:
+                    far = [hd for _ht, hd in hist[:-1] if hd > R_APPROACH]
+                    if len(hist) >= 3 and far:
+                        # team vote: skaters near net, Lab-classified
+                        votes: dict[str, int] = {}
+                        near: list[tuple[float, str]] = []
+                        for p in raw_players_per_k.get(k, []):
+                            if p.get("role_cid") != 4:
+                                continue
+                            pd_ = math.hypot(p["foot_x_px"] - nx, p["foot_y_px"] - ny)
+                            if pd_ > VOTE_R:
+                                continue
+                            tm = RT._lab_team_from_centers(
+                                float(p["L"]), float(p["a"]), float(p["b_lab"]),
+                                home_c, away_c, L_mid, amb,
+                            )
+                            if tm in ("HOME", "AWAY"):
+                                votes[tm] = votes.get(tm, 0) + 1
+                                near.append((pd_, tm))
+                        if not votes:
+                            continue
+                        team = max(votes.items(), key=lambda kv: kv[1])[0]
+                        entry = {
+                            "t": t, "k": k, "frame": int(f_indices[k]),
+                            "net_xy": (nx, ny), "team": team,
+                            "approach_d": max(hd for _ht, hd in hist[:-1]) if hist[:-1] else 0.0,
+                        }
+            if entry is not None and persisted:
+                candidates.append({"shot": s_idx, **entry})
+
+    if not candidates:
+        return []
+    # Earliest qualifying candidate wins (replays may show the same goal repeatedly).
+    best = min(candidates, key=lambda c: c["t"])
+    t_goal = best["t"]
+    nan = float("nan")
+    rows = [
+        {
+            "frame": int(round((t_goal - 1.2) * fps_in)), "t": round(t_goal - 1.2, 3),
+            "event": "SHOT_ATTEMPT", "subtype": "SOG", "team": best["team"],
+            "track_id": -1, "x_ft": nan, "y_ft": nan,
+            "x_start_ft": nan, "y_start_ft": nan, "x_end_ft": nan, "y_end_ft": nan,
+            "meta": "outcome=SOG,synth=net_region_shot",
+        },
+        {
+            "frame": best["frame"], "t": round(t_goal, 3),
+            "event": "GOAL", "subtype": "", "team": best["team"],
+            "track_id": -1, "x_ft": nan, "y_ft": nan,
+            "x_start_ft": nan, "y_start_ft": nan, "x_end_ft": nan, "y_end_ft": nan,
+            "meta": (
+                f"synth=net_region,shot={best['shot']},"
+                f"net_px={best['net_xy'][0]:.0f},{best['net_xy'][1]:.0f},"
+                f"approach_px={best['approach_d']:.0f}"
+            ),
+        },
+    ]
+    _fb(
+        "net_region_goal",
+        shot=best["shot"], t=round(t_goal, 2), team=best["team"],
+        candidates=len(candidates),
+    )
+    print(
+        f"NET_REGION_GOAL: shot={best['shot']} t={t_goal:.1f}s team={best['team']} "
+        f"candidates={len(candidates)} (image-space, uncalibrated)",
+        flush=True,
+    )
+    return rows
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", default="/tmp/nhl_goal_233.mp4")
@@ -1458,6 +1673,24 @@ def main() -> None:
             )
             _fb("events_full_fallback", live=len(events_df), full=len(ev_full))
             events_df = ev_full
+    # Image-space net goal synthesis for fully-uncalibrated shots (replay/alt angles)
+    try:
+        _has_goal = "event" in events_df.columns and bool((events_df["event"] == "GOAL").any())
+        if not _has_goal and len(pl_df) and len(pk_df):
+            _net_rows = _synthesize_net_region_goals(
+                events_df, shots, f_indices, H_i2f_map, seg_cache,
+                raw_puck_dets, raw_players_per_k,
+                locals().get("home_c"), locals().get("away_c"),
+                locals().get("L_mid"), locals().get("amb"),
+                fps_in, float(fw), float(fh),
+            )
+            if _net_rows:
+                events_df = pd.concat(
+                    [events_df, pd.DataFrame(_net_rows)], ignore_index=True,
+                ).sort_values(["t", "frame"]).reset_index(drop=True)
+                print(f"NET_REGION_GOAL_ADDED: events={len(events_df)}", flush=True)
+    except Exception as _e:
+        print(f"NET_REGION_GOAL_SKIPPED: {_e}", flush=True)
     # Optional: pin QC-audited events.csv only when PASS/ZONE/GOAL set still matches live detect
     keep_ev = cache / "events.csv"
     if args.reuse_cache and keep_ev.exists() and keep_ev.stat().st_size > 40:
