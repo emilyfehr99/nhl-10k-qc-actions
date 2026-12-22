@@ -11,6 +11,9 @@ on:
       player_every:
         description: "QC_PLAYER_EVERY (players on every Nth sampled frame; puck on all)"
         required: false
+      puck_crop:
+        description: "QC_PUCK_CROP (tracked puck window px, e.g. 448; 0=off)"
+        required: false
   push:
     paths:
       - "hockey_research/**"
@@ -18,7 +21,7 @@ on:
       - ".github/workflows/qc-3clips.yml"
 
 concurrency:
-  group: qc-3clips-${{ github.ref }}-${{ inputs.seed }}-${{ inputs.stride }}-${{ inputs.player_every }}
+  group: qc-3clips-${{ github.ref }}-${{ inputs.seed }}-${{ inputs.stride }}-${{ inputs.player_every }}-${{ inputs.puck_crop }}
   cancel-in-progress: true
 
 jobs:
@@ -80,6 +83,7 @@ jobs:
           CLIP_TIMEOUT_SEC: "3000"
           QC_STRIDE: ${{ inputs.stride || '2' }}
           QC_PLAYER_EVERY: ${{ inputs.player_every || '1' }}
+          QC_PUCK_CROP: ${{ inputs.puck_crop || '0' }}
         run: |
           lscpu | grep -E "Model name|^CPU\(s\)|Thread|Flags" | cut -c1-300
           python -u run_qc.py
@@ -158,6 +162,10 @@ jobs:
                      "| metric | " + " | ".join(f"{s} {tm.get(s, {}).get('label', '')}" for s in ("HOME", "AWAY")) + " |",
                      "|---|---|---|"]
               md += [f"| {k} | " + " | ".join(str(tm.get(s, {}).get(k, "")) for s in ("HOME", "AWAY")) + " |" for k in keys]
+              lg = a.parent / "render.log"
+              if lg.exists():
+                  pt = [l.strip() for l in lg.read_text(errors="ignore").splitlines() if l.startswith("PUCK_TIME")]
+                  md += ["", "`" + (pt[-1] if pt else "PUCK_TIME n/a") + "`"]
               md += ["", "<details><summary>play log</summary>", "", "```"]
               md += [str(e.get("playlog", "")) for e in (r.get("playlog") or [])]
               md += ["```", "</details>"]

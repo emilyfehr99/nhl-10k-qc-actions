@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -33,6 +34,7 @@ import events as EV  # noqa: E402
 import render_modern as RM  # noqa: E402
 import rink as RINK  # noqa: E402
 import rink_tracker as RT  # noqa: E402
+import puck_crop as PCROP  # noqa: E402
 import systems as SYS  # noqa: E402
 
 # Fallback telemetry: every rescue path records what fired, where, and how much
@@ -643,6 +645,8 @@ def main() -> None:
                     help="Override puck-model imgsz cap in --fast mode (0 = 640 default). QC raises this: goals need the puck at the crease.")
     ap.add_argument("--player-every", type=int, default=1,
                     help="Detect players on every Nth sampled frame (puck still runs on all). Events interpolate players onto puck frames.")
+    ap.add_argument("--puck-crop", type=int, default=0,
+                    help="Puck specialist on a tracked NxN native-res window (full frame only to acquire/refresh). 0 = off.")
     args = ap.parse_args()
     if not torch.cuda.is_available():
         cv2.setNumThreads(1)
@@ -717,6 +721,12 @@ def main() -> None:
         det_m = _infer_model(det_w, det_imgsz)
         coco_m = None if args.fast else YOLO(coco_w)
         pk_m = _infer_model(pk_w, pk_imgsz)
+        pk_crop_m = None
+        if args.puck_crop:
+            crop_w = Path(pk_w).with_name(f"{Path(pk_w).stem}_c{int(args.puck_crop)}.pt")
+            if not crop_w.exists():
+                shutil.copyfile(pk_w, crop_w)  # own file => own static-shape OpenVINO export dir
+            pk_crop_m = _infer_model(crop_w, int(args.puck_crop))
         pb_m = _infer_model(pb_w, 640 if args.fast else 1280) if pb_w.exists() else None
         print(
             f"PUCK_MODELS: specialist={pk_path.name}@imgsz{pk_imgsz} "
@@ -892,18 +902,41 @@ def main() -> None:
         buf_fr: list[np.ndarray] = []
         pk_seen = 0
 
+        pb_time = [0.0]
+        crop_tracker = PCROP.PuckCropTracker(crop=int(args.puck_crop)) if pk_crop_m is not None else None
+
+        def _pk_dets(model, img, imgsz):
+            pr = model.predict(img, classes=[0], conf=0.12, imgsz=imgsz, device=dev, verbose=False)[0]
+            pr.orig_img = None
+            if pr.boxes is None or not len(pr.boxes):
+                return []
+            return [(float(0.5 * (b[0] + b[2])), float(0.5 * (b[1] + b[3])), float(c))
+                    for b, c in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy())]
+
         def _flush_puck() -> None:
             nonlocal buf_k, buf_fr, pk_seen
             if not buf_k:
                 return
-            b_prs = pk_m.predict(buf_fr, classes=[0], conf=0.12, imgsz=pk_imgsz, device=dev, verbose=False)
-            for k, pr in zip(buf_k, b_prs):
-                pr.orig_img = None
-                if pr.boxes is not None and len(pr.boxes):
-                    for box, sc in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy()):
-                        raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), pk_tag))
+            if crop_tracker is None:
+                b_prs = pk_m.predict(buf_fr, classes=[0], conf=0.12, imgsz=pk_imgsz, device=dev, verbose=False)
+                for k, pr in zip(buf_k, b_prs):
+                    pr.orig_img = None
+                    if pr.boxes is not None and len(pr.boxes):
+                        for box, sc in zip(pr.boxes.xyxy.cpu().numpy(), pr.boxes.conf.cpu().numpy()):
+                            raw_puck_dets[k].append((float(0.5 * (box[0] + box[2])), float(0.5 * (box[1] + box[3])), float(sc), pk_tag))
+            else:
+                for k, fr_k in zip(buf_k, buf_fr):
+                    dets_k, _mode = PCROP.step(
+                        crop_tracker, float(f_indices[k]) / fps_in, fr_k,
+                        lambda im: _pk_dets(pk_m, im, pk_imgsz),
+                        lambda im: _pk_dets(pk_crop_m, im, int(args.puck_crop)),
+                    )
+                    for x_, y_, sc_ in dets_k:
+                        raw_puck_dets[k].append((x_, y_, sc_, pk_tag))
             if pb_m is not None:
+                t_pb = time.perf_counter()
                 b_pbs = pb_m.predict(buf_fr, classes=[1], conf=0.05, imgsz=pb_imgsz, device=dev, verbose=False)
+                pb_time[0] += time.perf_counter() - t_pb
                 for k, pr in zip(buf_k, b_pbs):
                     pr.orig_img = None
                     if pr.boxes is not None and len(pr.boxes):
@@ -914,12 +947,16 @@ def main() -> None:
                 print(f"PUCK {pk_seen}/{len(pk_eligible_ks)}", flush=True)
             buf_k, buf_fr = [], []
 
+        t_puck0 = time.perf_counter()
         for k, fr in clip.frames_at(pk_eligible_ks):
             buf_k.append(k)
             buf_fr.append(fr)
             if len(buf_k) >= bs:
                 _flush_puck()
         _flush_puck()
+        print(f"PUCK_TIME total={time.perf_counter() - t_puck0:.1f}s blade_model={pb_time[0]:.1f}s frames={len(pk_eligible_ks)} "
+              f"pk_hit={sum(1 for k_ in pk_eligible_ks if any(d_[3] == pk_tag for d_ in raw_puck_dets[k_]))} "
+              f"crop={'off' if crop_tracker is None else crop_tracker.stats}", flush=True)
 
         # Track-level skater-only team classification in luminance-weighted Lab space [2.2*L, a, b]
         # Fit strictly on isolated skaters (role_cid == 4, excluding goalies & refs!) from live Shot 0

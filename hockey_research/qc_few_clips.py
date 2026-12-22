@@ -37,6 +37,7 @@ SKIP_RENDER = os.environ.get("QC_SKIP_RENDER", "1").strip() not in ("0", "false"
 TIMEOUT_S = float(os.environ.get("CLIP_TIMEOUT_SEC", "1800"))
 STRIDE = int(os.environ.get("QC_STRIDE", "2"))
 PLAYER_EVERY = int(os.environ.get("QC_PLAYER_EVERY", "1"))
+PUCK_CROP = int(os.environ.get("QC_PUCK_CROP", "0"))
 # CI matrix: every shard picks the same clips (shared QC_SEED) and runs clips[idx::total].
 SHARD_IDX = int(os.environ.get("QC_SHARD_INDEX", "0"))
 SHARD_TOTAL = max(1, int(os.environ.get("QC_SHARD_TOTAL", "1")))
@@ -319,7 +320,7 @@ def main():
     clips = clips[SHARD_IDX::SHARD_TOTAL]
     n_expected = len(clips)
     print(
-        f"[qc] selected {len(clips)} clips → {QC} skip_render={SKIP_RENDER} timeout={TIMEOUT_S}s stride={STRIDE} player_every={PLAYER_EVERY}",
+        f"[qc] selected {len(clips)} clips → {QC} skip_render={SKIP_RENDER} timeout={TIMEOUT_S}s stride={STRIDE} player_every={PLAYER_EVERY} puck_crop={PUCK_CROP}",
         flush=True,
     )
 
@@ -370,6 +371,7 @@ def main():
             # crease/goal-mouth tracks aren't lost to the fast-mode 640 cap.
             "--puck-imgsz", "960",
             "--player-every", str(PLAYER_EVERY),
+            "--puck-crop", str(PUCK_CROP),
         ]
         if SKIP_RENDER:
             cmd.append("--skip-render")
