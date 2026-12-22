@@ -136,6 +136,34 @@ jobs:
                       team_bad.append((r.get("clip_id"), r.get("nhl_side"), r.get("goal_teams")))
               if any(f.get("severity") == "hard" for f in (r.get("qc_flags") or [])):
                   hard.append(r.get("clip_id"))
+          import os
+          md = ["## NHL QC metrics", "",
+                "| clip | NHL | status | goal team | events | time s |", "|---|---|---|---|---|---|"]
+          for r in rows:
+              md.append(f"| {r['away']}@{r['home']} {r['clip_id']} | {r.get('nhl_type')} {r.get('nhl_side')} "
+                        f"| {r.get('status')} | {','.join(r.get('goal_teams') or []) or '-'} "
+                        f"| {r.get('n_events')} | {r.get('elapsed_s')} |")
+          keys = ["goals", "shots", "sog", "fenwick", "shots_blocked", "xG", "hd_shots", "passes_completed",
+                  "pass_completion_pct", "zone_entries_carry", "zone_entries_dump", "zone_exits_carry",
+                  "zone_exits_clear", "turnovers_forced", "possession_s", "oz_time_s"]
+          for r in rows:
+              a = qc / f"{r['away']}_at_{r['home']}_{r['clip_id']}" / "analytics.json"
+              if not a.exists():
+                  continue
+              an = json.loads(a.read_text())
+              tm = an.get("teams", {})
+              sm = an.get("summary", {})
+              md += ["", f"### {r['away']}@{r['home']} {r['clip_id']} — skaters {sm.get('unique_roster_skaters')}, "
+                         f"shifts {sm.get('total_shifts')}, live {sm.get('live_calibrated_s')}s",
+                     "| metric | " + " | ".join(f"{s} {tm.get(s, {}).get('label', '')}" for s in ("HOME", "AWAY")) + " |",
+                     "|---|---|---|"]
+              md += [f"| {k} | " + " | ".join(str(tm.get(s, {}).get(k, "")) for s in ("HOME", "AWAY")) + " |" for k in keys]
+              md += ["", "<details><summary>play log</summary>", "", "```"]
+              md += [str(e.get("playlog", "")) for e in (r.get("playlog") or [])]
+              md += ["```", "</details>"]
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+                  fh.write("\n".join(md) + "\n")
           if len(ok) < need or len(rows) < need or missing_pl or goal_miss or team_bad or hard:
               raise SystemExit(
                   f"QC not 100%: ok={len(ok)}/{need} missing_playlogs={missing_pl} "
@@ -148,6 +176,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nhl-10k-qc-report
-          path: nhl_10k_qc/qc_report.json
+          path: |
+            nhl_10k_qc/qc_report.json
+            nhl_10k_qc/*/analytics.json
+            nhl_10k_qc/*/events.csv
+            nhl_10k_qc/*/playlog.json
+            nhl_10k_qc/*/qc_flags.json
           if-no-files-found: warn
           retention-days: 14
