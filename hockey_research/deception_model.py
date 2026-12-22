@@ -109,6 +109,33 @@ def fetch_and_analyze_goal(game_id: int, event_id: int) -> dict | None:
     if len(frames) < 25:
         return None
 
+    scored = score_opening_sequence(
+        frames,
+        game_id=game_id,
+        event_id=event_id,
+        matchup=f"{away_ab} @ {home_ab}",
+        scoring_team=home_ab if att_team == "H" else away_ab,
+        scorer=roster.get(scorer_id, f"#{scorer_id}"),
+        att_team=att_team,
+    )
+    return scored
+
+
+def score_opening_sequence(
+    frames: list[dict],
+    *,
+    game_id: int = 0,
+    event_id: int = 0,
+    matchup: str = "",
+    scoring_team: str = "",
+    scorer: str = "",
+    att_team: str = "H",
+) -> dict | None:
+    """Deception / numerical-opening features on already-parsed 10 Hz sprite frames."""
+    if len(frames) < 25:
+        return None
+    def_team = "A" if att_team == "H" else "H"
+
     # Determine attacking net gx (-89 or +89) from puck position at the end of the clip
     end_x = float(np.median([fr["puck"][0] for fr in frames[-8:]]))
     gx = -89.0 if end_x < 0 else 89.0
@@ -248,9 +275,9 @@ def fetch_and_analyze_goal(game_id: int, event_id: int) -> dict | None:
 
     return {
         "game_id": game_id, "event_id": event_id,
-        "matchup": f"{away_ab} @ {home_ab}",
-        "scoring_team": home_ab if att_team == "H" else away_ab,
-        "scorer": roster.get(scorer_id, f"#{scorer_id}"),
+        "matchup": matchup,
+        "scoring_team": scoring_team,
+        "scorer": scorer,
         "att_team": att_team, "gx": gx, "goal_k": goal_rel,
         "frames": out_frames, "feats": feat_rows,
     }
