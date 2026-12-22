@@ -35,6 +35,7 @@ import render_modern as RM  # noqa: E402
 import rink as RINK  # noqa: E402
 import rink_tracker as RT  # noqa: E402
 import puck_crop as PCROP  # noqa: E402
+import scorebug as SB  # noqa: E402
 import systems as SYS  # noqa: E402
 
 # Fallback telemetry: every rescue path records what fired, where, and how much
@@ -645,6 +646,7 @@ def main() -> None:
                     help="Override puck-model imgsz cap in --fast mode (0 = 640 default). QC raises this: goals need the puck at the crease.")
     ap.add_argument("--player-every", type=int, default=1,
                     help="Detect players on every Nth sampled frame (puck still runs on all). Events interpolate players onto puck frames.")
+    ap.add_argument("--scorebug", type=int, default=1, help="Read scorebug score changes as GOAL truth (1=on)")
     ap.add_argument("--puck-crop", type=int, default=0,
                     help="Puck specialist on a tracked NxN native-res window (full frame only to acquire/refresh). 0 = off.")
     args = ap.parse_args()
@@ -1728,6 +1730,22 @@ def main() -> None:
                 print(f"NET_REGION_GOAL_ADDED: events={len(events_df)}", flush=True)
     except Exception as _e:
         print(f"NET_REGION_GOAL_SKIPPED: {_e}", flush=True)
+    # Scorebug score changes: GOAL truth when the puck is hidden (scrums, behind-mesh replays)
+    if args.scorebug:
+        try:
+            sb_rows = SB.read_series(args.video, args.start, args.end, args.home, args.away)
+            sb_changes = SB.score_changes(sb_rows)
+            n_goal0 = int((events_df["event"] == "GOAL").sum()) if len(events_df) else 0
+            events_df, sb_added = SB.reconcile_goals(events_df, sb_changes, sb_rows, float(fps_in))
+            n_goal1 = int((events_df["event"] == "GOAL").sum()) if len(events_df) else 0
+            print(
+                f"SCOREBUG: reads={len(sb_rows)} changes={[(round(c['t_change'], 1), c['team'], c['score']) for c in sb_changes]} "
+                f"goals {n_goal0}->{n_goal1} added={[(r['t'], r['team']) for r in sb_added if r['event'] == 'GOAL']}",
+                flush=True,
+            )
+            _fb("scorebug", reads=len(sb_rows), changes=len(sb_changes), goals_before=n_goal0, goals_after=n_goal1)
+        except Exception as _e:
+            print(f"SCOREBUG_SKIPPED: {_e}", flush=True)
     # Optional: pin QC-audited events.csv only when PASS/ZONE/GOAL set still matches live detect
     keep_ev = cache / "events.csv"
     if args.reuse_cache and keep_ev.exists() and keep_ev.stat().st_size > 40:

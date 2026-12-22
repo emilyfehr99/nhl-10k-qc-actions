@@ -47,7 +47,7 @@ jobs:
       - name: Install deps (CPU torch)
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests rapidocr-onnxruntime
 
       - name: Fetch weights from GitHub Release
         env:
