@@ -473,6 +473,19 @@ def track_players_rink_space(
     u_frames = np.sort(df["frame"].unique())
     f_to_t = df.groupby("frame")["t"].first().to_dict()
     step_f = int(np.median(np.diff(u_frames))) if len(u_frames) >= 2 else 1
+    # Sample-count knobs are defined at the 30fps QC rate; rescale so their duration
+    # holds at coarser player sampling (10fps: 8 samples would mean 0.8s, not 0.27s).
+    f_ts = np.array([f_to_t[f] for f in u_frames], dtype=np.float64)
+    dt_med = float(np.median(np.diff(f_ts))) if len(f_ts) >= 2 else 1.0 / 30.0
+    rate_scale = max(1.0, dt_med * 30.0)
+    min_track_frames = max(3, int(math.ceil(min_track_frames / rate_scale)))
+    max_bridge_frames = max(1, int(round(max_bridge_frames / rate_scale)))
+    if rate_scale >= 3.0:
+        kern = np.array([0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0], dtype=np.float64)
+    elif rate_scale >= 1.5:
+        kern = np.array([0.0, 0.06, 0.24, 0.40, 0.24, 0.06, 0.0], dtype=np.float64)
+    else:
+        kern = np.array([0.04, 0.12, 0.22, 0.24, 0.22, 0.12, 0.04], dtype=np.float64)
 
     active: list[_WorldTrack] = []
     finished: list[_WorldTrack] = []
@@ -801,7 +814,6 @@ def track_players_rink_space(
 
     rows_out: list[dict] = []
     num_cols = ["x1", "y1", "x2", "y2", "foot_x_px", "foot_y_px", "foot_x_ft", "foot_y_ft"]
-    kern = np.array([0.04, 0.12, 0.22, 0.24, 0.22, 0.12, 0.04], dtype=np.float64)
 
     for clean_id, tr in enumerate(all_tracks, start=1):
         g = pd.DataFrame(tr.history).sort_values("frame").drop_duplicates("frame")

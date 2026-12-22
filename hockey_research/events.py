@@ -33,6 +33,56 @@ def _zone(x: float) -> str:
     return "NZ"
 
 
+def _densify_players(players: pd.DataFrame, frame_t: dict[int, float], max_gap_s: float = 0.35) -> pd.DataFrame:
+    """Linearly interpolate each track's rink feet onto puck frames it lacks (gap <= max_gap_s).
+
+    Event logic looks players up at the puck's frame. When players and puck are
+    sampled at different rates (coarse players, dense puck windows) an exact-frame
+    lookup returns nobody. Skaters move <=35 ft/s with bounded acceleration, so a
+    straight line across a <=0.35s gap is within a few inches of truth.
+    """
+    if players is None or not len(players) or "track_id" not in players.columns:
+        return players
+    have = set(players["frame"].astype(np.int64).unique().tolist())
+    want = np.array(sorted(int(f) for f in frame_t if int(f) not in have), dtype=np.int64)
+    if not len(want):
+        return players
+    p_ft = players[["frame", "t"]].dropna().drop_duplicates("frame")
+    if len(p_ft) < 2:
+        return players
+    sec_per_frame = float(np.median(np.diff(p_ft["t"].to_numpy(float)) / np.maximum(np.diff(p_ft["frame"].to_numpy(float)), 1)))
+    new_rows = []
+    for _tid, g in players.dropna(subset=["foot_x_ft", "foot_y_ft"]).groupby("track_id"):
+        if len(g) < 2:
+            continue
+        g = g.sort_values("frame")
+        gf = g["frame"].to_numpy(dtype=np.int64)
+        lo = np.searchsorted(gf, want, side="right") - 1
+        sel = (lo >= 0) & (lo < len(gf) - 1)
+        if not sel.any():
+            continue
+        wf, lo = want[sel], lo[sel]
+        hi = lo + 1
+        gap_s = (gf[hi] - gf[lo]) * sec_per_frame
+        keep = gap_s <= max_gap_s
+        if not keep.any():
+            continue
+        wf, lo, hi = wf[keep], lo[keep], hi[keep]
+        a = (wf - gf[lo]) / np.maximum(gf[hi] - gf[lo], 1)
+        base = g.iloc[np.where(a < 0.5, lo, hi)].copy()
+        gx, gy = g["foot_x_ft"].to_numpy(float), g["foot_y_ft"].to_numpy(float)
+        base["foot_x_ft"] = gx[lo] + a * (gx[hi] - gx[lo])
+        base["foot_y_ft"] = gy[lo] + a * (gy[hi] - gy[lo])
+        base["frame"] = wf
+        base["t"] = [float(frame_t[int(f)]) for f in wf]
+        if "bridged" in base.columns:
+            base["bridged"] = 1  # interpolated, not detected: overlays skip, pixel box is the nearer real one
+        new_rows.append(base)
+    if not new_rows:
+        return players
+    return pd.concat([players, *new_rows], ignore_index=True).sort_values(["frame", "track_id"]).reset_index(drop=True)
+
+
 def _mark_shot_blocked(events: list[dict], t_shot: float, team: str) -> None:
     """Outcome is decided at release (SOG/WIDE); a block detected after release overrides it."""
     for row in reversed(events):
@@ -188,7 +238,9 @@ def _clean_puck_track(
         # 100 ft/s ≈ 68 mph soft gate for island jumps; real slapshots still land as in_goal or denser tracks
         if (not in_goal) and (not on_stick) and math.hypot(xs[j_nxt] - xs[i_cur], ys[j_nxt] - ys[i_cur]) / dt_step > 100.0:
             best_ret, best_spd = -1, 90.0
-            for k_ret in range(j_nxt + 1, min(len(pk), j_nxt + 16)):
+            for k_ret in range(j_nxt + 1, len(pk)):
+                if ts[k_ret] - ts[j_nxt] > 0.5:  # = 15 samples at 30fps
+                    break
                 dt_ret = max(ts[k_ret] - ts[i_cur], 1e-4)
                 s_ret = math.hypot(xs[k_ret] - xs[i_cur], ys[k_ret] - ys[i_cur]) / dt_ret
                 if s_ret < best_spd:
@@ -671,6 +723,9 @@ def detect_events(
         attack_gx = dict(attack_gx_override)
     else:
         attack_gx = _infer_attack_nets(players)
+    if pucks is not None and len(pucks) and {"frame", "t"} <= set(pucks.columns):
+        _pft = pucks[["frame", "t"]].dropna()
+        players = _densify_players(players, dict(zip(_pft["frame"].astype(int), _pft["t"].astype(float))))
     pl_by_frame: dict[int, pd.DataFrame] = {int(f): g for f, g in players.groupby("frame")}
     sorted_frames = sorted(pl_by_frame.keys())
 
@@ -885,7 +940,8 @@ def detect_events(
             post_ok = False
             v_disp_fps = spd_fps if has_vel else 0.0
             if seg_id[i + 1] == seg_id[i]:
-                j_p = min(n_pk - 1, i + 2) if seg_id[i + 2] == seg_id[i] else i + 1
+                # Post-crossing velocity over ~0.07s (2 samples at 30fps, 1 at <=15fps)
+                j_p = i + 2 if (seg_id[i + 2] == seg_id[i] and ts[i + 2] - t1 <= 0.10) else i + 1
                 dt_p = max(ts[j_p] - t1, 1e-4)
                 vx_p = (xs[j_p] - x1) / dt_p
                 vy_p = (ys[j_p] - y1) / dt_p
@@ -1111,8 +1167,8 @@ def detect_events(
                 # tracked puck actually enters the net mouth (handles lateral track jumps).
                 y_net_ok = abs(y_net) <= 6.0
                 if not y_net_ok and abs(y_net) <= 16.0 and shot_dist <= 40.0:
-                    for j_la in range(i, min(n_pk, i + 12)):
-                        if float(ts[j_la]) - t0 > 0.55:
+                    for j_la in range(i, n_pk):
+                        if float(ts[j_la]) - t0 > 0.40:
                             break
                         x_la, y_la = float(xs[j_la]), float(ys[j_la])
                         if (gx > 0 and x_la >= 88.0 and abs(y_la) <= 4.3) or (gx < 0 and x_la <= -88.0 and abs(y_la) <= 4.3):
@@ -1157,7 +1213,10 @@ def detect_events(
                 # Robust pre-impact release speed (avoids both 0.033s jump spikes and post-net stopped frames).
                 # Prefer p75 over median — median under-reads slap/wrist peaks when half the window is stickhandle.
                 spd_samples = []
-                for j_s in range(max(1, i - 2), min(n_pk, i + 3)):
+                # Steps starting within ±0.075s of release (= ±2 samples at 30fps)
+                for j_s in range(max(1, int(np.searchsorted(ts, t0 - 0.075)) + 1), n_pk):
+                    if float(ts[j_s - 1]) > t0 + 0.075:
+                        break
                     dt_j = float(ts[j_s] - ts[j_s - 1])
                     if 0.015 <= dt_j <= 0.25:
                         sp_j = math.hypot(float(xs[j_s] - xs[j_s - 1]), float(ys[j_s] - ys[j_s - 1])) / dt_j
@@ -1193,8 +1252,8 @@ def detect_events(
                 net_confirmed = False
                 approached = False
                 t_net_hit = None
-                for j_la in range(i, min(n_pk, i + 18)):
-                    if float(ts[j_la]) - t0 > 1.35:
+                for j_la in range(i, n_pk):
+                    if float(ts[j_la]) - t0 > 0.60:
                         break
                     x_la, y_la = float(xs[j_la]), float(ys[j_la])
                     if (gx > 0 and x_la >= 70.0) or (gx < 0 and x_la <= -70.0):

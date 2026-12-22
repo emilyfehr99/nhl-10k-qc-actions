@@ -412,6 +412,8 @@ def main() -> None:
     ap.add_argument("--skip-sticks", action="store_true", help="Skip shaft/blade YOLO. Players, puck, and the play log still run.")
     ap.add_argument("--puck-imgsz", type=int, default=0,
                     help="Override puck-model imgsz cap in --fast mode (0 = 640 default). QC raises this: goals need the puck at the crease.")
+    ap.add_argument("--player-every", type=int, default=1,
+                    help="Detect players on every Nth sampled frame (puck still runs on all). Events interpolate players onto puck frames.")
     args = ap.parse_args()
     if not torch.cuda.is_available():
         cv2.setNumThreads(1)
@@ -524,19 +526,38 @@ def main() -> None:
         bs = max(1, int(args.batch_size)) if dev.startswith("cuda") else max(1, min(16 if args.fast else 8, int(args.batch_size)))
 
         # Color frames are decoded for this pass only, then dropped. Results must not keep orig_img.
-        det_results = []
+        # Players are detected on every `player_every`-th sampled frame; the puck models
+        # still run on all of them (puck recall per frame is low, so density matters there).
+        pe = max(1, int(args.player_every))
+        det_results: list = [None] * N
         seen = 0
-        for batch in clip.batches(bs):
+        buf_dk: list[int] = []
+        buf_dfr: list[np.ndarray] = []
+
+        def _flush_det() -> None:
+            nonlocal seen, buf_dk, buf_dfr
+            if not buf_dk:
+                return
             preds = det_m.predict(
-                batch, classes=[3, 4, 5, 6], conf=0.10,
+                buf_dfr, classes=[3, 4, 5, 6], conf=0.10,
                 imgsz=det_imgsz, device=dev, verbose=False,
             )
-            for r in preds:
+            for kk, r in zip(buf_dk, preds):
                 r.orig_img = None
-            det_results.extend(preds)
-            seen += len(batch)
-            if seen == len(batch) or seen % 200 < bs:
-                print(f"DET {seen}/{N}", flush=True)
+                det_results[kk] = r
+            seen += len(buf_dk)
+            if seen == len(buf_dk) or seen % 200 < bs:
+                print(f"DET {seen}/{(N + pe - 1) // pe}", flush=True)
+            buf_dk, buf_dfr = [], []
+
+        for k, _fidx, fr in clip.color_frames():
+            if k % pe:
+                continue
+            buf_dk.append(k)
+            buf_dfr.append(fr)
+            if len(buf_dk) >= bs:
+                _flush_det()
+        _flush_det()
 
         pk_eligible_ks: list[int] = []
         _color = clip.color_frames()
@@ -550,6 +571,7 @@ def main() -> None:
                 raise RuntimeError(f"missing decoded frame {k}")
             return _hold[2]
 
+        det_elig = False
         for s_idx, (sa, sb) in enumerate(shots):
             is_short_shot = (sb - sa) < 8
 
@@ -560,9 +582,10 @@ def main() -> None:
 
                 # Direct predict (no 2D ByteTrack overhead — rink_tracker.py handles world-space tracking!)
                 tr = det_results[k]
-                all_b = tr.boxes.xyxy.cpu().numpy() if (tr.boxes is not None and len(tr.boxes)) else np.zeros((0, 4))
-                all_c = tr.boxes.cls.cpu().numpy().astype(int) if (tr.boxes is not None and len(tr.boxes)) else np.zeros((0,), int)
-                all_s = tr.boxes.conf.cpu().numpy() if (tr.boxes is not None and len(tr.boxes)) else np.zeros((0,), float)
+                has_b = tr is not None and tr.boxes is not None and len(tr.boxes)
+                all_b = tr.boxes.xyxy.cpu().numpy() if has_b else np.zeros((0, 4))
+                all_c = tr.boxes.cls.cpu().numpy().astype(int) if has_b else np.zeros((0,), int)
+                all_s = tr.boxes.conf.cpu().numpy() if has_b else np.zeros((0,), float)
                 all_i = np.array([next_synthetic_tid + j for j in range(len(all_b))], int)
                 next_synthetic_tid += len(all_b)
 
@@ -631,7 +654,9 @@ def main() -> None:
                     })
                 raw_players_per_k[k] = prows
                 raw_puck_dets[k] = dets
-                if not is_short_shot and len(boxes) >= 2:
+                if tr is not None:
+                    det_elig = len(boxes) >= 2
+                if not is_short_shot and det_elig:
                     pk_eligible_ks.append(k)
 
                 kick_cache[k] = RINK.extract_yellow_kickplate(fr, n_cols=28) if not is_short_shot else np.zeros((0, 2))
@@ -1320,6 +1345,10 @@ def main() -> None:
                 max_miss_sec=1.0, stitch_max_gap_sec=8.0, min_track_frames=8, max_bridge_frames=8,
             )
             print(f"RINK-SPACE TRACKER: {pl_df['track_id'].nunique()} stable tracks (zero cross-team swaps)")
+            if int(args.player_every) > 1 and len(pl_df):
+                n0 = len(pl_df)
+                pl_df = EV._densify_players(pl_df, {int(f): float(f) / fps_in for f in f_indices})
+                print(f"PLAYER_DENSIFY: every={args.player_every} rows {n0} -> {len(pl_df)}", flush=True)
             # Persist POST-tracking identities (players.csv stays pre-tracking for cache reuse)
             pl_df.to_csv(cache / "players_tracked.csv", index=False)
 
