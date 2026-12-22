@@ -9,3 +9,5 @@ video_pull/downloads/
 *.pt
 *.zip
 .DS_Store
+nhl_10k_qc_overlays/
+cpb_gap_audit/
