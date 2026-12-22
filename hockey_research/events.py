@@ -292,8 +292,16 @@ def _classify_pass(px0: float, py0: float, x1: float, y1: float, travel: float, 
         return "BREAKOUT_PASS"
     if in_dz and attack_gx is not None and (d0 - d1) >= 8.0 and abs(x1) < abs(px0) - 8.0:
         return "BREAKOUT_PASS"
+    # Breakout across own blue into the neutral zone: previously fell through to
+    # STRETCH_PASS on the zone change, mislabeling routine zone-exit tape passes.
+    # (Passes that reach the attacking OZ stay STRETCH.)
+    if attack_gx is not None and travel >= 10.0:
+        if attack_gx > 0 and px0 < -25.0 and -25.0 < x1 <= 25.0 and x1 - px0 >= 10.0:
+            return "BREAKOUT_PASS"
+        if attack_gx < 0 and px0 > 25.0 and -25.0 <= x1 < 25.0 and px0 - x1 >= 10.0:
+            return "BREAKOUT_PASS"
     # Board corridor (not only glued to kickplate |y|≥34 — glass-side cycle ~|y|22–32)
-    if abs(py0) >= 22.0 and abs(y1) >= 20.0 and 10.0 <= travel <= 48.0 and abs(y1 - py0) <= 14.0:
+    if abs(py0) >= 22.0 and abs(y1) >= 20.0 and 10.0 <= travel <= 70.0 and abs(y1 - py0) <= 14.0:
         return "BOARD_PASS"
     if travel >= 35.0 and _zone(px0) != _zone(x1):
         return "STRETCH_PASS"
@@ -837,10 +845,21 @@ def detect_events(
         if dist <= 6.5 and tid >= 0:
             flight_start = {"t": t1, "x": x1, "y": y1, "team": team, "touched": False}
         elif flight_start is not None:
-            if dist <= 7.5:
+            # "Touched" = someone actually played the puck (<=4.5ft stick range)
+            # AFTER the release grace window. The old <=7.5ft annulus latched on
+            # the shooter's own follow-through frames, so ICING could never fire.
+            if dist <= 4.5 and (t1 - flight_start["t"]) > 0.12:
                 flight_start["touched"] = True
             elif same_seg and (t1 - flight_start["t"]) <= 3.5 and not flight_start["touched"]:
-                if (flight_start["x"] < -2.0 and x1 >= 89.0 and vx > 25.0) or (flight_start["x"] > 2.0 and x1 <= -89.0 and vx < -25.0):
+                # NHL icing: puck shot from BEHIND the shooting team's OWN goal line,
+                # untouched, across the far goal line wide of the net. "Own" depends on
+                # that team's attack direction — a dump from behind the OPPONENT's net
+                # is a legal clear, not icing. (Old |x|>2 threshold flagged long clears.)
+                _agx_ice = attack_gx.get(flight_start.get("team", ""))
+                if (
+                    (_agx_ice is not None and _agx_ice > 0 and flight_start["x"] <= -88.0 and x1 >= 89.0 and vx > 25.0)
+                    or (_agx_ice is not None and _agx_ice < 0 and flight_start["x"] >= 88.0 and x1 <= -89.0 and vx < -25.0)
+                ):
                     if abs(y1) > 4.5:
                         emit(f1, t1, "ICING", "UNTOUCHED_CLEAR", flight_start["team"], -1, x1, y1, f"from_x={flight_start['x']:.0f}ft")
                         flight_start = None
@@ -981,6 +1000,10 @@ def detect_events(
                     continue
                 def_tm = "AWAY" if att_tm == "HOME" else "HOME"
                 pl_prev = pl_by_frame.get(f0, players.iloc[0:0])
+                # Race gate: a CARRY entry requires the attacker to be at least as
+                # close to the puck as the nearest defender — otherwise a defender
+                # winning a 50/50 still mints a controlled entry for the attacker.
+                _, _, d_def_pk = _nearest_skater(pl_f, x1, y1, team_filter=def_tm)
                 emitted_entry = False
                 for _, sr in att_sk.iterrows():
                     tid_a = int(sr["track_id"])
@@ -990,6 +1013,8 @@ def detect_events(
                     if not in_oz_now:
                         continue
                     d_pk = math.hypot(x_a - x1, y_a - y1)
+                    if d_pk > 5.0 and d_pk > d_def_pk + 2.5:
+                        continue
                     puck_ahead = (agx > 0 and x1 >= x_a - 2.0) or (agx < 0 and x1 <= x_a + 2.0)
                     # Carry-in: skater on puck OR chasing a dump a few feet ahead
                     if d_pk > 16.0 and not (puck_ahead and d_pk <= 28.0):
@@ -1252,7 +1277,7 @@ def detect_events(
                         xg_g = predict_shot_xg(d_g, ang_g, is_rebound=is_reb_g, is_rush=is_rush_g)
                         sub_g = "CREASE_SHOT" if d_g <= 16.0 else ("SLOT_SHOT" if d_g <= 30.0 and abs(y0) <= 16.0 else "CIRCLE_SHOT")
                         v_g = min(102.0, math.hypot(x1 - x0, y1 - y0) / max(t1 - t0, 1e-4) * 0.681818)
-                        emit(f0, t0, "SHOT_ATTEMPT", f"{sub_g}_SOG", g_team, g_tid, x0, y0, f"outcome=SOG,xG={xg_g:.3f},v={v_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush={int(is_rush_g)}")
+                        emit(f0, t0, "SHOT_ATTEMPT", f"{sub_g}_SOG", g_team, g_tid, x0, y0, f"outcome=SOG,xG={xg_g:.3f},v={v_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush={int(is_rush_g)},synth=crease_poke")
                     g_meta = f"v={min(106.0, last_shot['spd']*0.681818):.0f}mph" if shot_ok else ""
                     emit(f1, t1, "GOAL", "", g_team, g_tid, gx_s, y1, g_meta, x_start=x0, y_start=y0, x_end=gx_s, y_end=y1)
                     if shot_ok:
@@ -1360,7 +1385,7 @@ def detect_events(
                         sub_g = "CIRCLE_SHOT"
                     emit(
                         int(rel_pf), rel_pt, "SHOT_ATTEMPT", f"{sub_g}_SOG", att_tm, g_tid, rel_px, rel_py,
-                        f"outcome=SOG,xG={xg_g:.3f},v={v_mph_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush=1",
+                        f"outcome=SOG,xG={xg_g:.3f},v={v_mph_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush=1,synth=blackout",
                         x_start=rel_px, y_start=rel_py, x_end=gx_s, y_end=y_mouth,
                     )
                     emit(
@@ -1555,7 +1580,7 @@ def detect_events(
             own_for_pass = own_puck or firm_tape
             if not opp_has_ball and recv_ok and own_for_pass and prev_same is not None and prev_same["tid"] != tid:
                 seg_gap = int(seg_id[i]) - int(prev_same["seg"])
-                is_board_rim = (abs(prev_same["y"]) >= 38.0 and abs(y1) >= 38.0 and tr_p > 48.0)
+                is_board_rim = (abs(prev_same["y"]) >= 38.0 and abs(y1) >= 38.0 and tr_p > 70.0)
                 is_post_shot = (last_shot is not None and (t1 - last_shot["t"]) <= 0.30)
                 agx_tm = attack_gx.get(team)
                 # True drop: uncontested, receiver BEHIND passer vs attack direction, short soft transfer
@@ -1696,7 +1721,7 @@ def detect_events(
                                     and team != pending_entry["team"] and abs(x_ev) <= 52.0):
                                 emit(f_ev, t_ev, "ENTRY_DENIAL", "BLUE_LINE_TAKEAWAY", team, tid, x_ev, y_ev, f"gap={pending_entry['gap_ft']:.1f}ft")
                                 pending_entry["denied"] = True
-                        elif (seg_id[i] - p_seg <= 1) and 10.0 < travel <= 55.0 and dt_tr <= 1.5 and 8.0 <= avg_spd <= 145.0:
+                        elif (seg_id[i] - p_seg <= 1) and 10.0 < travel <= 90.0 and dt_tr <= 1.5 and 8.0 <= avg_spd <= 145.0:
                             to_kind = "PASS_INTERCEPT" if avg_spd >= 18.0 else "GIVEAWAY"
                             emit(f_ev, t_ev, "TURNOVER", f"{to_kind} #{tid}", team, tid, x_ev, y_ev, f"zone={to_zone},danger={danger},len={travel:.0f}ft")
                             last_to_t, last_to_xy = t_ev, (x_ev, y_ev)
@@ -1859,9 +1884,19 @@ def compute_clip_analytics(
     skater_events: dict[int, dict] = {}
 
     if events_df is not None and len(events_df):
-        # Pre-index BLOCKED_SHOT and GOAL timestamps so blocked shots aren't SOG/WIDE and tipped goals are always SOG
-        blk_times = [float(r["t"]) for _, r in events_df[events_df["event"] == "BLOCKED_SHOT"].iterrows()]
-        goal_times = [(str(r.get("team", "")), float(r["t"])) for _, r in events_df[events_df["event"] == "GOAL"].iterrows()]
+        # Pre-index BLOCKED_SHOT and GOAL timestamps so blocked shots aren't SOG/WIDE and tipped goals are always SOG.
+        # BLOCKED_SHOT.team is the BLOCKING team — attribute each block to the nearest
+        # preceding SHOT_ATTEMPT (the shot it blocked) so a block can't contaminate
+        # the other team's shot on quick rebound sequences.
+        blk_times: dict[str, list[float]] = {"HOME": [], "AWAY": []}
+        goal_times = [(str(r.get("team", "")), float(r.get("t", 0.0))) for _, r in events_df[events_df["event"] == "GOAL"].iterrows()]
+        _sa = events_df[events_df["event"] == "SHOT_ATTEMPT"][["t", "team"]]
+        for _, br in events_df[events_df["event"] == "BLOCKED_SHOT"].iterrows():
+            t_b = float(br.get("t", 0.0))
+            prior = _sa[(_sa["t"] <= t_b) & (_sa["t"] >= t_b - 0.9)]
+            if not len(prior):
+                continue
+            blk_times[str(prior.loc[prior["t"].idxmax(), "team"])].append(t_b)
         for _, r in events_df.iterrows():
             ev = str(r.get("event", ""))
             tm = str(r.get("team", ""))
@@ -1877,7 +1912,7 @@ def compute_clip_analytics(
             if ev == "SHOT_ATTEMPT":
                 teams[tm]["shots"] += 1
                 was_goal = any(gt_tm == tm and 0.0 <= (gt - t_ev_r) <= 2.2 for gt_tm, gt in goal_times)
-                was_blocked = (not was_goal) and any(0.0 <= (bt - t_ev_r) <= 0.65 for bt in blk_times)
+                was_blocked = (not was_goal) and any(0.0 <= (bt - t_ev_r) <= 0.65 for bt in blk_times.get(tm, []))
                 if was_blocked:
                     teams[tm]["shots_blocked"] += 1
                     if tid >= 0:

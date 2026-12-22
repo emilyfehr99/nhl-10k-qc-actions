@@ -76,9 +76,20 @@ def compute_goalie_features(
             attack_gx = {}
 
     # Shots faced / goals against come from the OPPONENT's events.
+    # Every GOAL pairs with a SHOT_ATTEMPT(_SOG) — do NOT also append GOAL rows
+    # (that double-counted every goal in shots_faced and inflated save%).
+    # Blocked shots never reach the goalie: exclude attempts followed by a
+    # BLOCKED_SHOT (attributed to the nearest preceding attempt).
     shots = {"HOME": [], "AWAY": []}   # per-shot dicts
     goals_against = {"HOME": 0, "AWAY": 0}
     if events_df is not None and len(events_df) and {"event", "team", "t"}.issubset(events_df.columns):
+        _sa_all = events_df[events_df["event"] == "SHOT_ATTEMPT"][["t", "team"]]
+        _blocked_ts: set[float] = set()
+        for _, br in events_df[events_df["event"] == "BLOCKED_SHOT"].iterrows():
+            t_b = float(br.get("t", 0.0))
+            prior = _sa_all[(_sa_all["t"] <= t_b) & (_sa_all["t"] >= t_b - 0.9)]
+            if len(prior):
+                _blocked_ts.add(round(float(prior["t"].max()), 3))
         for _, er in events_df.iterrows():
             ev = str(er.get("event", ""))
             sub = str(er.get("subtype", "") or "")
@@ -88,12 +99,16 @@ def compute_goalie_features(
             defender = "AWAY" if shooter == "HOME" else "HOME"
             t_ev = float(er.get("t", 0.0))
             if ev == "SHOT_ATTEMPT" and ("_SOG" in sub or sub.endswith("SOG")):
-                shots[defender].append({"t": t_ev, "x": float(er.get("x_ft", np.nan)),
-                                        "y": float(er.get("y_ft", np.nan)), "meta": str(er.get("meta", "") or "")})
+                if round(t_ev, 3) in _blocked_ts:
+                    continue  # blocked before reaching the crease
+                # Shot location = goal-line intercept (x_end/y_end), not release point:
+                # a point release at |y|=30 can still be a cross-crease shot on net.
+                xe, ye = er.get("x_end_ft"), er.get("y_end_ft")
+                sx = float(xe) if xe is not None and np.isfinite(float(xe)) else float(er.get("x_ft", np.nan))
+                sy = float(ye) if ye is not None and np.isfinite(float(ye)) else float(er.get("y_ft", np.nan))
+                shots[defender].append({"t": t_ev, "x": sx, "y": sy, "meta": str(er.get("meta", "") or "")})
             elif ev == "GOAL":
                 goals_against[defender] += 1
-                shots[defender].append({"t": t_ev, "x": float(er.get("x_ft", np.nan)),
-                                        "y": float(er.get("y_ft", np.nan)), "meta": str(er.get("meta", "") or ""), "goal": True})
 
     teams_out: dict[str, dict] = {}
     for tm in ("HOME", "AWAY"):
