@@ -1,0 +1,111 @@
+name: Full game (condensed, sharded)
+on:
+  workflow_dispatch:
+    inputs:
+      game_id:
+        description: "NHL game id"
+        required: false
+        default: "2025020013"
+
+concurrency:
+  group: full-game-${{ inputs.game_id }}
+  cancel-in-progress: true
+
+jobs:
+  chunk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        idx: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cpu-torch-py311-v1
+      - name: Install deps (CPU torch)
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
+      - name: Fetch weights
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download weights-v2 -R emilyfehr99/nhl-10k-qc-actions -p '*.zip' -D /tmp/wrel
+          unzip -qo "$(ls /tmp/wrel/*.zip | head -1)" -d /tmp/nhl_unz
+          if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then cp -a /tmp/nhl_unz/nhl_weights_bundle/. .; else cp -a /tmp/nhl_unz/. .; fi
+          git checkout -- hockey_research || true
+      - name: Run chunk
+        env:
+          HOCKEY_ROOT: ${{ github.workspace }}
+          HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
+          HOCKEY_QC_DIR: ${{ github.workspace }}/full_game
+          FG_OUT: ${{ github.workspace }}/full_game
+          FG_GAME_ID: ${{ inputs.game_id || '2025020013' }}
+          FG_CHUNKS: "20"
+          FG_CHUNK_IDX: ${{ matrix.idx }}
+          FG_OVERLAP_SEC: "3"
+          CLIP_TIMEOUT_SEC: "3000"
+        run: python -u hockey_research/full_game.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fg-chunk-${{ matrix.idx }}
+          path: |
+            full_game/chunk_*.json
+            full_game/render_*.log
+            full_game/cache_*/events.csv
+            full_game/cache_*/pucks.csv
+            full_game/cache_*/players_tracked.csv
+          retention-days: 14
+
+  summary:
+    needs: chunk
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: pip install pandas opencv-python-headless numpy scipy pillow
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fg-chunk-*
+          merge-multiple: true
+          path: full_game
+      - name: Merge + score vs NHL
+        env:
+          HOCKEY_ROOT: ${{ github.workspace }}
+          HOCKEY_QC_DIR: ${{ github.workspace }}/full_game
+          FG_OUT: ${{ github.workspace }}/full_game
+          FG_GAME_ID: ${{ inputs.game_id || '2025020013' }}
+          FG_CHUNKS: "20"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u hockey_research/full_game.py summary
+          python - <<'PY'
+          import json, os, subprocess
+          from datetime import datetime
+          j = json.loads(subprocess.check_output(["gh", "run", "view", os.environ["GITHUB_RUN_ID"], "-R", os.environ["GITHUB_REPOSITORY"], "--json", "jobs,createdAt"]))
+          p = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
+          ch = [x for x in j["jobs"] if x["name"].startswith("chunk") and x.get("completedAt") and not x["completedAt"].startswith("0001")]
+          wall = (max(p(x["completedAt"]) for x in ch) - p(j["createdAt"])).total_seconds() if ch else 0
+          line = f"\n**Wall time (dispatch → last chunk done): {wall/60:.1f} min** across {len(ch)} runners\n"
+          print(line)
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(line)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-game-report
+          path: |
+            full_game/full_game_report.json
+            full_game/full_game_events.csv

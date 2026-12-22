@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Full-game run: NHL condensed game (all live play, stoppages removed) split across N runners.
+
+shard   : download the game's condensed video, render chunk CHUNK_IDX ([i*L, (i+1)*L) + overlap) → chunk_<i>.json
+summary : merge chunks (each event owned by the chunk whose core range holds its frame), score vs NHL play-by-play.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import pandas as pd
+
+ROOT = Path(os.environ.get("HOCKEY_ROOT", Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(ROOT / "hockey_research"))
+import qc_few_clips as Q  # noqa: E402
+import events as EV  # noqa: E402
+
+OUT = Path(os.environ.get("FG_OUT", ROOT / "full_game"))
+OUT.mkdir(parents=True, exist_ok=True)
+GAME_ID = int(os.environ.get("FG_GAME_ID", "2025020013"))
+N_CHUNKS = max(1, int(os.environ.get("FG_CHUNKS", "20")))
+OVERLAP_S = float(os.environ.get("FG_OVERLAP_SEC", "3"))
+STRIDE = int(os.environ.get("QC_STRIDE", "2"))
+TIMEOUT_S = float(os.environ.get("CLIP_TIMEOUT_SEC", "3000"))
+
+
+def game_meta() -> dict:
+    rr = Q.get_json(f"https://api-web.nhle.com/v1/gamecenter/{GAME_ID}/right-rail")
+    pbp = Q.get_json(f"https://api-web.nhle.com/v1/gamecenter/{GAME_ID}/play-by-play")
+    vid = (rr.get("gameVideo") or {}).get("condensedGame")
+    if not vid:
+        raise SystemExit(f"no condensed game video for {GAME_ID}")
+    return {
+        "video_id": int(vid),
+        "home": pbp["homeTeam"]["abbrev"], "away": pbp["awayTeam"]["abbrev"],
+        "home_id": pbp["homeTeam"]["id"], "away_id": pbp["awayTeam"]["id"],
+        "plays": pbp.get("plays", []),
+    }
+
+
+def shard(idx: int) -> None:
+    m = game_meta()
+    mp4 = OUT / "game.mp4"
+    t0 = time.time()
+    if not Q.download(m["video_id"], Q.policy_key(), mp4):
+        raise SystemExit("download failed")
+    cap = cv2.VideoCapture(str(mp4))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    nf = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    core = math.ceil(nf / N_CHUNKS)
+    c0, c1 = idx * core, min(nf, (idx + 1) * core)
+    s, e = max(0, c0 - int(OVERLAP_S * fps)), min(nf - 1, c1 + int(OVERLAP_S * fps))
+    cache = OUT / f"cache_{idx}"
+    cmd = [
+        sys.executable, str(ROOT / "hockey_research" / "render_nhl_broadcast.py"),
+        "--video", str(mp4), "--start", str(s), "--end", str(e), "--stride", str(STRIDE),
+        "--batch-size", "2", "--home", m["home"], "--away", m["away"],
+        "--cache-dir", str(cache), "--out", str(OUT / f"overlay_{idx}.mp4"), "--out-width", "960",
+        "--fast", "--puck-imgsz", "960", "--skip-render",
+    ]
+    env = dict(os.environ, HOCKEY_WEIGHTS_DIR=str(ROOT), PYTHONUNBUFFERED="1")
+    print(f"[fg] game={GAME_ID} {m['away']}@{m['home']} chunk {idx}/{N_CHUNKS} frames {s}-{e} core {c0}-{c1} fps={fps:.2f}", flush=True)
+    rc, timed_out = Q.run_render(cmd, env, OUT / f"render_{idx}.log", TIMEOUT_S)
+    cdir = Q.find_cache(OUT, cache) or cache
+    ev = pd.DataFrame()
+    if (cdir / "events.csv").exists() and (cdir / "events.csv").stat().st_size > 0:
+        ev = pd.read_csv(cdir / "events.csv")
+    elif (cdir / "pucks.csv").exists() and (cdir / "players_tracked.csv").exists():
+        ev = EV.detect_events(pd.read_csv(cdir / "players_tracked.csv"), pd.read_csv(cdir / "pucks.csv"))
+    if len(ev):
+        ev = ev[(ev["frame"] >= c0) & (ev["frame"] < c1)]
+    rec = {
+        "chunk": idx, "rc": rc, "timed_out": timed_out, "elapsed_s": round(time.time() - t0, 1),
+        "fps": fps, "frames": [s, e], "core": [c0, c1], "video_s": round(nf / fps, 1),
+        "events": json.loads(ev.to_json(orient="records")) if len(ev) else [],
+    }
+    (OUT / f"chunk_{idx}.json").write_text(json.dumps(rec, default=str))
+    print(f"[fg] chunk {idx} rc={rc} timeout={timed_out} events={len(rec['events'])} elapsed={rec['elapsed_s']}s", flush=True)
+
+
+def summary() -> None:
+    m = game_meta()
+    side = {m["home_id"]: "HOME", m["away_id"]: "AWAY"}
+    nhl = {"HOME": {"goals": 0, "sog": 0}, "AWAY": {"goals": 0, "sog": 0}}
+    for p in m["plays"]:
+        typ = p.get("typeDescKey")
+        tm = side.get((p.get("details") or {}).get("eventOwnerTeamId"))
+        if tm and typ in ("goal", "shot-on-goal"):
+            nhl[tm]["sog"] += 1
+            if typ == "goal":
+                nhl[tm]["goals"] += 1
+    chunks = [json.loads(f.read_text()) for f in sorted(OUT.glob("chunk_*.json"))]
+    ev = pd.DataFrame([e for c in chunks for e in c["events"]])
+    det = {"HOME": {"goals": 0, "sog": 0}, "AWAY": {"goals": 0, "sog": 0}}
+    goals = []
+    if len(ev):
+        ev = ev.sort_values("frame")
+        for r in ev.itertuples():
+            tm = str(getattr(r, "team", ""))
+            if tm not in det:
+                continue
+            if r.event == "GOAL":
+                det[tm]["goals"] += 1
+                goals.append((round(float(r.t), 1), tm))
+            if r.event == "SHOT_ATTEMPT" and "outcome=SOG" in str(getattr(r, "meta", "")):
+                det[tm]["sog"] += 1
+    el = [c["elapsed_s"] for c in chunks]
+    video_s = chunks[0]["video_s"] if chunks else 0
+    md = [f"## Full game {GAME_ID}: {m['away']} @ {m['home']} (condensed game, {video_s/60:.1f} min of live play)", "",
+          f"chunks done: {len(chunks)}/{N_CHUNKS} · timeouts: {sum(c['timed_out'] for c in chunks)} · "
+          f"slowest chunk: {max(el) if el else 0:.0f}s · median: {sorted(el)[len(el)//2] if el else 0:.0f}s", "",
+          "| | NHL goals | detected goals | NHL SOG | detected SOG |", "|---|---|---|---|---|"]
+    for tm, ab in (("HOME", m["home"]), ("AWAY", m["away"])):
+        md.append(f"| {tm} {ab} | {nhl[tm]['goals']} | {det[tm]['goals']} | {nhl[tm]['sog']} | {det[tm]['sog']} |")
+    md += ["", f"detected goals (video t, team): {goals}", "",
+           f"events total: {len(ev)} · by type: {ev['event'].value_counts().to_dict() if len(ev) else {}}"]
+    text = "\n".join(md)
+    print(text)
+    (OUT / "full_game_report.json").write_text(json.dumps(
+        {"game_id": GAME_ID, "nhl": nhl, "detected": det, "goals": goals, "chunk_elapsed_s": el, "n_events": len(ev)}, indent=2))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+            fh.write(text + "\n")
+    if len(ev):
+        ev.to_csv(OUT / "full_game_events.csv", index=False)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["summary"]:
+        summary()
+    else:
+        shard(int(os.environ.get("FG_CHUNK_IDX", "0")))
