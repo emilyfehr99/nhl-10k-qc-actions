@@ -406,9 +406,26 @@ def main():
                     cv2.imwrite(str(clip_dir / f"still_{tag}.jpg"), frame)
             cap.release()
 
+        # Fallback telemetry: which rescue paths fired and how much they covered.
+        # This is the "situations a/b/c" map for shrinking fallback dependence.
+        fb_path = cdir / "fallbacks.json" if cdir is not None else None
+        fallbacks = []
+        if fb_path is not None and fb_path.exists():
+            try:
+                fallbacks = json.loads(fb_path.read_text())
+                shutil.copy2(fb_path, clip_dir / "fallbacks.json")
+            except Exception:
+                fallbacks = []
+        fb_kinds = {}
+        for rec in fallbacks:
+            k = str(rec.get("kind", "?"))
+            fb_kinds[k] = fb_kinds.get(k, 0) + 1
+
         print(f"[qc] {status.upper()} {cid} events={len(ev)} goal={int(has_goal)} {elapsed}s nhl={c['nhl_type']}", flush=True)
         for ln in lines:
             print(f"    {ln['t']:6.2f}s  {ln['playlog']}", flush=True)
+        if fb_kinds:
+            print(f"    fallbacks: {fb_kinds}", flush=True)
         reports.append({
             **c,
             "status": status,
@@ -418,6 +435,7 @@ def main():
             "goal_teams": goal_teams,
             "nhl_side": nhl_side,
             "qc_flags": flags,
+            "fallback_kinds": fb_kinds,
             "playlog": lines,
             "overlay": str(out_mp4) if out_mp4.exists() else None,
             "analytics_teams": {

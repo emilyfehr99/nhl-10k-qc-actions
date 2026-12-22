@@ -34,6 +34,26 @@ import rink as RINK  # noqa: E402
 import rink_tracker as RT  # noqa: E402
 import systems as SYS  # noqa: E402
 
+# Fallback telemetry: every rescue path records what fired, where, and how much
+# it covered. Dumped to cache/fallbacks.json so QC can rank which situations
+# (uncalibrated angles, occlusions, replays) the primary model still misses.
+FALLBACK_TELEMETRY: list[dict] = []
+
+
+def _fb(kind: str, **fields) -> None:
+    rec = {"kind": kind, **{k: v for k, v in fields.items() if v is not None}}
+    FALLBACK_TELEMETRY.append(rec)
+    brief = " ".join(f"{k}={v}" for k, v in rec.items() if k != "kind")
+    print(f"FALLBACK[{kind}] {brief}", flush=True)
+
+
+def _dump_fallbacks(cache: Path) -> None:
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "fallbacks.json").write_text(json.dumps(FALLBACK_TELEMETRY, indent=2, default=str))
+    except Exception as e:
+        print(f"FALLBACK_DUMP_FAILED: {e}", flush=True)
+
 
 def _apply_continuous_puck_belief(
     pk_df: pd.DataFrame,
@@ -49,6 +69,7 @@ def _apply_continuous_puck_belief(
         import puck_belief as PB
     except ImportError:
         print("PUCK_BELIEF SKIPPED: module not in this checkout", flush=True)
+        _fb("puck_belief", status="module_missing")
         return pk_df
     if pk_df is None or not len(pk_df):
         return pk_df
@@ -83,12 +104,20 @@ def _apply_continuous_puck_belief(
         )
     except Exception as e:
         print(f"PUCK_BELIEF FAILED: {e} — keeping raw detections", flush=True)
+        _fb("puck_belief", status="failed", err=str(e)[:200])
         return pk_df
     if belief is None or not len(belief):
+        _fb("puck_belief", status="empty")
         return pk_df
     out = PB.merge_belief_with_detections(pk_df, belief)
     if "t" not in out.columns:
         out["t"] = out["frame"].astype(float) / float(max(fps, 1.0))
+    try:
+        modes = out["puck_mode"].value_counts().to_dict() if "puck_mode" in out.columns else {}
+        n_fill = int((~out["observed"].fillna(False)).sum()) if "observed" in out.columns else None
+        _fb("puck_belief", status="ok", total=len(out), filled=n_fill, modes=modes)
+    except Exception:
+        pass
     return out
 
 
@@ -762,6 +791,8 @@ def main() -> None:
 
         # Global Fixed-Tripod PTZ Camera Bundle Adjustment per shot
         H_i2f_map, res_map, rink_mask_per_k = {}, {}, {}
+        h_method: dict[int, str] = {}  # fidx -> which stage produced its homography
+        ba_meta: dict[int, dict] = {}  # s_idx -> compact PTZ-BA outcome
         shot0_tripod = None
 
         def _best_raw_puck_px(k_idx: int):
@@ -831,6 +862,7 @@ def main() -> None:
                         H_cut = _of_chain_H(prev_H, grays, prev_k, sa, p_boxes_per_k, (fh, fw))
                         if H_cut is not None:
                             print(f"SHOT {s_idx} CUT OF-H: propagated from shot {s_idx - 1}")
+                            _fb("cut_of_h", shot=s_idx, len=L_shot)
                     if H_cut is not None:
                         H_init_shot = [H_cut] + [None] * (L_shot - 1)
                         anchor_pts_t0 = []
@@ -848,6 +880,7 @@ def main() -> None:
                         f_bounds = (2500.0, 18000.0)
                     else:
                         f_bounds = (700.0, 12000.0)
+                        _fb("cut_transfer_failed", shot=s_idx, len=L_shot)
 
             H_ba, res_ba, meta = RINK.solve_shot_ptz_bundle_adjustment(
                 s_grays, s_kicks, s_masks, s_feats,
@@ -855,12 +888,15 @@ def main() -> None:
                 anchor_pts_t0=anchor_pts_t0, init_tripod=init_tripod, f_bounds=f_bounds,
             )
             print(f"SHOT {s_idx} PTZ-BA: {meta}")
+            ba_meta[s_idx] = {k: v for k, v in meta.items() if k != "tripod"}
             if s_idx == 0 and meta.get("ok"):
                 shot0_tripod = meta["tripod"]
 
             for i in range(L_shot):
                 fidx = f_indices[sa + i]
                 H_i2f_map[fidx] = H_ba[i] if RINK.validate_homography(H_ba[i], (fh, fw)) else None
+                if H_i2f_map[fidx] is not None:
+                    h_method[fidx] = "ba_ptz"
                 res_map[fidx] = float(res_ba[i]) if (res_ba[i] is not None and np.isfinite(res_ba[i])) else None
 
             # Fill any isolated invalid frames inside a calibrated shot by interpolating neighboring valid Hs
@@ -898,6 +934,7 @@ def main() -> None:
                         H_fill = H_i2f_map[f_indices[sa + right[0]]].copy()
                     if H_fill is not None:
                         H_i2f_map[fidx] = H_fill
+                        h_method[fidx] = "interp"
                         # Synthetic fill marker (>=1.95); excluded from replay med_res
                         res_map[fidx] = 2.0
 
@@ -914,6 +951,7 @@ def main() -> None:
                 H_of = _of_chain_H(H_prev, grays, sa + i - 1, sa + i, p_boxes_per_k, (fh, fw))
                 if H_of is not None:
                     H_i2f_map[fidx] = H_of
+                    h_method[fidx] = "of_prop"
                     res_map[fidx] = 2.15
                     n_of += 1
             if n_of:
@@ -947,6 +985,7 @@ def main() -> None:
                     res_c = float(rres.get("residual_ft", 99.0))
                     if res_c < 1.5 and RINK.validate_homography(H_cand, (fh, fw)):
                         H_i2f_map[fidx] = H_cand
+                        h_method[fidx] = "feature_fb"
                         res_map[fidx] = res_c
                         prev_H = H_cand
                         n_fb += 1
@@ -977,7 +1016,23 @@ def main() -> None:
                             H_i2f_map[fidx] = cand if RINK.validate_homography(cand, (fh, fw)) else H_i2f_map[f_indices[i - 1]].copy()
                         else:
                             H_i2f_map[fidx] = H_br.copy()
+                        h_method[fidx] = "strobe_bridge"
                         res_map[fidx] = 2.2
+
+        # Per-shot homography provenance: which stage calibrated each frame and
+        # how much of the shot still has no H. This is the fallback-usage map.
+        for s_idx, (sa, sb) in enumerate(shots):
+            methods = Counter(
+                h_method.get(f_indices[k], "none") for k in range(sa, sb)
+            )
+            _fb(
+                "shot_h",
+                shot=s_idx,
+                len=sb - sa,
+                ba_ok=bool(ba_meta.get(s_idx, {}).get("ok")),
+                ba_reason=ba_meta.get(s_idx, {}).get("reason"),
+                frames=dict(methods),
+            )
 
         # Viterbi puck tracker
         puck_dfs = []
@@ -1201,8 +1256,10 @@ def main() -> None:
         pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
         if len(pk_df) != pk_before:
             pk_df.to_csv(cache / "pucks.csv", index=False)
+            _fb("blade_refine", stage="pre_track", before=pk_before, after=len(pk_df))
 
     if args.detect_only:
+        _dump_fallbacks(cache)
         print(f"DETECT_ONLY_DONE: {cache}")
         return
 
@@ -1215,6 +1272,7 @@ def main() -> None:
         after = pl_df["team"].value_counts().to_dict() if "team" in pl_df.columns else {}
         if before != after:
             print(f"LAB PRECLASS: {before} -> {after}")
+            _fb("lab_preclass", before=before, after=after)
             if not cache_ready:
                 pl_df.to_csv(cache / "players.csv", index=False)
         on_ice = pl_df["foot_x_ft"].abs().le(99.5) & pl_df["foot_y_ft"].abs().le(42.2)
@@ -1248,7 +1306,6 @@ def main() -> None:
     # med_fov<58 + break — emptied the play-log despite a tracked GOAL in shot1.
     ev_parts = []
     live_f_set: set[int] = set()
-    live_has_events = False
     live_has_goal = False
     for s_idx, (sa, sb) in enumerate(shots):
         if (sb - sa) <= 2:
@@ -1285,6 +1342,7 @@ def main() -> None:
         )
         if is_replay:
             print(f"REPLAY SUPPRESS shot={s_idx} fov={med_fov:.1f}ft res={med_res:.2f} cov={cov:.2f}")
+            _fb("replay_suppress", shot=s_idx, len=sb - sa, fov_ft=round(med_fov, 1), res=round(med_res, 2), cov=round(cov, 2))
             # Stop only after the GOAL was seen (post-goal celebration/replay
             # boundary). Routine live events (zone entries, passes) do NOT
             # mean the play is over — NHL clips cut to uncalibrated alternate
@@ -1302,7 +1360,6 @@ def main() -> None:
             )
             if len(ev_seg):
                 ev_parts.append(ev_seg)
-                live_has_events = True
                 if (ev_seg["event"] == "GOAL").any():
                     live_has_goal = True
         elif live_has_goal:
@@ -1317,6 +1374,7 @@ def main() -> None:
                 f"EVENTS_FULL_FALLBACK: live={len(events_df)} → full={len(ev_full)}",
                 flush=True,
             )
+            _fb("events_full_fallback", live=len(events_df), full=len(ev_full))
             events_df = ev_full
     # Optional: pin QC-audited events.csv only when PASS/ZONE/GOAL set still matches live detect
     keep_ev = cache / "events.csv"
@@ -1386,6 +1444,7 @@ def main() -> None:
 
     # Play-log / CI path: events + analytics (+ refined puck) — skip stick redetect / overlay encode.
     if args.skip_render:
+        _dump_fallbacks(cache)
         print(f"SKIP_RENDER_DONE: events={len(events_df)} → {cache}", flush=True)
         return
 
@@ -1486,6 +1545,7 @@ def main() -> None:
             pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
             if len(pk_df) != pk_before or "puck_mode" in pk_df.columns:
                 pk_df.to_csv(cache / "pucks.csv", index=False)
+                _fb("blade_refine", stage="post_sticks", before=pk_before, after=len(pk_df))
                 if not (args.reuse_cache and (cache / "events.csv").exists() and (cache / "events.csv").stat().st_size > 40):
                     if len(pl_df) and len(pk_df):
                         events_df = EV.annotate_contested_exits(EV.detect_events(pl_df, pk_df))
@@ -1493,6 +1553,7 @@ def main() -> None:
     elif not sticks_by_frame:
         missing = shaft_w.name if not shaft_w.exists() else blade_w.name
         print(f"STICKS SKIPPED: missing {missing}", flush=True)
+        _fb("sticks_skipped", missing=missing)
 
     # Temporal stick smoothing: bridge 1-2 frame shaft/blade dropouts using attached player (dx, dy) motion
     if sticks_by_frame and len(pl_df):
@@ -1710,6 +1771,7 @@ def main() -> None:
     if rc != 0:
         raise RuntimeError(f"ffmpeg exited with code {rc}")
     Path(tmp_out).replace(args.out)
+    _dump_fallbacks(cache)
     print(f"SAVED_OK ({out_w}x{out_h}): {args.out}")
 
 
