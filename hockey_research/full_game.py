@@ -70,11 +70,14 @@ def shard(idx: int) -> None:
     rc, timed_out = Q.run_render(cmd, env, OUT / f"render_{idx}.log", TIMEOUT_S)
     cdir = Q.find_cache(OUT, cache) or cache
     ev = pd.DataFrame()
-    if (cdir / "events.csv").exists() and (cdir / "events.csv").stat().st_size > 0:
-        ev = pd.read_csv(cdir / "events.csv")
-    elif (cdir / "pucks.csv").exists() and (cdir / "players_tracked.csv").exists():
-        ev = EV.detect_events(pd.read_csv(cdir / "players_tracked.csv"), pd.read_csv(cdir / "pucks.csv"))
-    if len(ev):
+    try:
+        if (cdir / "events.csv").exists():
+            ev = pd.read_csv(cdir / "events.csv")
+        elif (cdir / "pucks.csv").exists() and (cdir / "players_tracked.csv").exists():
+            ev = EV.detect_events(pd.read_csv(cdir / "players_tracked.csv"), pd.read_csv(cdir / "pucks.csv"))
+    except pd.errors.EmptyDataError:
+        ev = pd.DataFrame()
+    if len(ev) and "frame" in ev.columns:
         ev = ev[(ev["frame"] >= c0) & (ev["frame"] < c1)]
     rec = {
         "chunk": idx, "rc": rc, "timed_out": timed_out, "elapsed_s": round(time.time() - t0, 1),
