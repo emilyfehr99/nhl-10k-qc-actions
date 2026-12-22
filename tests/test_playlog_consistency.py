@@ -53,3 +53,23 @@ def test_blocked_shot_stat_has_no_xg():
                      "meta": "outcome=BLOCKED,xG=0.087,v=68mph"})
     _, title, stat = _format_event_editorial(row)
     assert title == "Slot Shot" and stat == "BLOCKED · 68 mph"
+
+
+def test_goal_vetoed_when_first_observed_puck_is_wide_of_the_post():
+    """MTL@DET: interpolated samples crossed the line; the next detection was at y=7 (around the post)."""
+    import numpy as np
+    xs = np.array([-84.8, -86.4, -88.0, -88.3, -91.3, -91.9])
+    ys = np.array([2.1, 2.5, 0.95, 1.0, 7.1, 9.5])
+    ts = np.array([5.84, 5.91, 5.97, 6.04, 6.11, 6.17])
+    obs = np.array([True, True, False, False, True, True])
+    assert EV._puck_went_wide_after(xs, ys, ts, obs, 2, -89.0)
+
+
+def test_goal_kept_when_observed_puck_stays_in_the_mouth():
+    """MTL@DET real goal: observed (87.5,-0.3) -> (89.2,-0.7) -> (90.9,-1.2)."""
+    import numpy as np
+    xs = np.array([81.6, 87.5, 89.2, 90.9, 92.0])
+    ys = np.array([-8.9, -0.3, -0.7, -1.2, -1.5])
+    ts = np.array([16.65, 16.75, 16.82, 16.88, 16.95])
+    obs = np.array([False, True, True, True, False])
+    assert not EV._puck_went_wide_after(xs, ys, ts, obs, 2, 89.0)

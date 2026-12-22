@@ -96,6 +96,25 @@ def _mark_shot_blocked(events: list[dict], t_shot: float, team: str) -> None:
         return
 
 
+def _puck_went_wide_after(xs, ys, ts, obs, i: int, gx: float, horizon_s: float = 0.6) -> bool:
+    """True when the first *observed* puck after a goal-line crossing at sample i sits wide of the posts.
+
+    A puck that went in stays inside the 6 ft mouth (|y| <= 3, frame |y| <= 4.5 with parallax). MTL@DET: an
+    interpolated (unobserved) gap put the puck at the line, but the next detection was at y=7 sliding to the
+    corner — it went around the post. The false goal then set post_goal_dead and hid the real goal 11 s later.
+    """
+    end = 1.0 if gx > 0 else -1.0
+    for j in range(i, len(xs)):
+        if ts[j] - ts[i] > horizon_s:
+            return False
+        if not obs[j]:
+            continue
+        if xs[j] * end >= 86.0:
+            return abs(ys[j]) > 4.5
+        return False
+    return False
+
+
 def _infer_attack_nets_from_skater_depth(players: pd.DataFrame) -> dict[str, float]:
     """Fallback attack map: last-man vote per end = defending team at that end."""
     sk = players[players["role_cid"] == 4].dropna(subset=["foot_x_ft"])
@@ -794,6 +813,7 @@ def detect_events(
     ys = pk["y_ft"].to_numpy(dtype=np.float64)
     ts = pk["t"].to_numpy(dtype=np.float64)
     fs = pk["frame"].to_numpy(dtype=int)
+    obs = (pk["observed"].astype(str).str.lower() == "true").to_numpy() if "observed" in pk.columns else np.ones(n_pk, bool)
 
     # Continuous-track segment IDs (allow up to 0.36s brief blur on 85-100 mph shots & passes)
     vx_arr = np.full(n_pk, np.nan)
@@ -1340,6 +1360,8 @@ def detect_events(
                     and abs(y1) <= 4.3
                 )
                 direct_entry = direct_entry or snap_entry
+                if (shot_ok or direct_entry) and _puck_went_wide_after(xs, ys, ts, obs, i, gx_s):
+                    shot_ok = direct_entry = False
                 if shot_ok or direct_entry:
                     att_team_for_gx = next((tm for tm, agx in attack_gx.items() if agx == gx_s), None)
                     g_team = att_team_for_gx or (last_shot["team"] if shot_ok else (confirmed_owner["team"] if confirmed_owner else team))
