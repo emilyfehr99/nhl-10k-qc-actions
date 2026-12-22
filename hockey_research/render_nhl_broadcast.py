@@ -971,26 +971,42 @@ def main() -> None:
                         prev_H = cand_H
                         break
                 n_fb = 0
+                n_feat = n_solve = n_res_rej = n_val_rej = 0
                 for i in range(L_shot):
                     fidx = f_indices[sa + i]
                     if H_i2f_map.get(fidx) is not None:
                         continue
+                    feats_i = s_feats.get(i, {})
+                    if not feats_i:
+                        continue
+                    n_feat += 1
                     rres = RINK.solve_homography_from_features(
-                        s_feats.get(i, {}), (fh, fw),
+                        feats_i, (fh, fw),
                         raw_masks=s_masks.get(i), prev_H=prev_H,
                     )
                     if rres is None:
                         continue
+                    n_solve += 1
                     H_cand = np.array(rres["H_image_to_feet"], dtype=np.float64)
                     res_c = float(rres.get("residual_ft", 99.0))
-                    if res_c < 1.5 and RINK.validate_homography(H_cand, (fh, fw)):
-                        H_i2f_map[fidx] = H_cand
-                        h_method[fidx] = "feature_fb"
-                        res_map[fidx] = res_c
-                        prev_H = H_cand
-                        n_fb += 1
-                if n_fb:
+                    if res_c >= 1.5:
+                        n_res_rej += 1
+                        continue
+                    if not RINK.validate_homography(H_cand, (fh, fw)):
+                        n_val_rej += 1
+                        continue
+                    H_i2f_map[fidx] = H_cand
+                    h_method[fidx] = "feature_fb"
+                    res_map[fidx] = res_c
+                    prev_H = H_cand
+                    n_fb += 1
+                if n_fb or n_feat:
                     print(f"SHOT {s_idx} PER-FRAME FALLBACK: {n_fb}/{L_shot} frames calibrated")
+                    _fb(
+                        "feature_fb_stats", shot=s_idx, len=L_shot,
+                        with_feats=n_feat, solves=n_solve, res_rejected=n_res_rej,
+                        val_rejected=n_val_rej, accepted=n_fb,
+                    )
 
         # Bridge short strobe-flash shots (<8 frames) that sit between two calibrated shots
         for s_idx, (sa, sb) in enumerate(shots):

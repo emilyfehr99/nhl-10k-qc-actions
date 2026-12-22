@@ -120,19 +120,17 @@ def correct_crease_goalie_teams(df: pd.DataFrame) -> pd.DataFrame:
 def split_home_away_centers(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return (home_center, away_center) from two Lab cluster centers.
 
-    NHL convention: the HOME team wears white ~85-90% of games, so the
-    whiter cluster (low a/b chroma, high L) is HOME — NOT the darker one.
-    The previous dark=HOME assumption globally swapped teams in every
-    light-home matchup (e.g. MIN whites vs CBJ navy -> goals credited to
-    the wrong side, QC team_mismatch). Chroma picks the neutral/white
-    cluster; L breaks near-ties.
+    NHL convention: the AWAY team wears white ~80-85% of games; HOME wears
+    the colored/dark primary. "Whiteness" = high L with low a/b chroma —
+    the neutral cluster is AWAY, the other is HOME. (The inverted
+    whiter=HOME assumption in 5467a20 globally swapped teams on every
+    normal matchup — QC team_mismatch on TOR@DET and CBJ@MIN.)
     """
+    L = centers[:, 0].astype(float)
     chroma = np.sqrt((centers[:, 1] - 128.0) ** 2 + (centers[:, 2] - 128.0) ** 2)
-    if abs(float(chroma[0] - chroma[1])) >= 6.0:
-        home_i = int(np.argmin(chroma))
-    else:
-        home_i = int(np.argmax(centers[:, 0]))  # lighter cluster -> home
-    return centers[home_i], centers[1 - home_i]
+    whiteness = L - 1.5 * chroma
+    away_i = int(np.argmax(whiteness))
+    return centers[1 - away_i], centers[away_i]
 
 
 def _lab_team_from_centers(
