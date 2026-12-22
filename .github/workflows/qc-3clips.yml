@@ -7,24 +7,32 @@ on:
       - "run_qc.py"
       - ".github/workflows/qc-3clips.yml"
 
+concurrency:
+  group: qc-3clips-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   qc:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-          cache: pip
 
-      - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cpu-torch-py311-v1
 
       - name: Install deps (CPU torch)
         run: |
-          pip install -U pip
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
 
@@ -46,38 +54,66 @@ jobs:
           test -f yolo_ultralytics/HockeyAI_model_weight.pt
           test -f yolo_ultralytics/cvfh_segmentation.pt
           test -f yolo_ultralytics/puck_det_v1.pt
-          ls -la yolo_ultralytics | head
 
-      - name: Run 3-clip QC
+      - name: Run QC shard
         env:
           HOCKEY_ROOT: ${{ github.workspace }}
           HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
           HOCKEY_QC_DIR: ${{ github.workspace }}/nhl_10k_qc
           QC_N_CLIPS: "3"
+          QC_SEED: ${{ github.run_id }}
+          QC_SHARD_INDEX: ${{ matrix.shard }}
+          QC_SHARD_TOTAL: "3"
           MAX_CLIP_SEC: "60"
           QC_OUT_WIDTH: "960"
           QC_SKIP_RENDER: "1"
           CLIP_TIMEOUT_SEC: "1800"
           QC_STRIDE: "2"
+        run: python -u run_qc.py
+
+      - name: Tag shard report
+        if: always()
         run: |
-          set -euo pipefail
-          python -u run_qc.py
+          [ -f nhl_10k_qc/qc_report.json ] && mv nhl_10k_qc/qc_report.json nhl_10k_qc/qc_report_${{ matrix.shard }}.json || true
+
+      - name: Upload QC artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nhl-10k-qc-${{ matrix.shard }}
+          path: nhl_10k_qc/
+          if-no-files-found: warn
+          retention-days: 14
+
+  summary:
+    needs: qc
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nhl-10k-qc-*
+          merge-multiple: true
+          path: nhl_10k_qc
+
+      - name: Merge + gate
+        run: |
           python - <<'PY'
           import json
           from pathlib import Path
-          rep = Path("nhl_10k_qc/qc_report.json")
-          assert rep.exists(), "missing qc_report.json"
-          rows = json.loads(rep.read_text())
+          qc = Path("nhl_10k_qc")
+          rows = []
+          for f in sorted(qc.glob("qc_report_*.json")):
+              rows += json.loads(f.read_text())
+          (qc / "qc_report.json").write_text(json.dumps(rows, indent=2))
+          need = 3
           ok = [r for r in rows if str(r.get("status", "")).startswith("ok")]
           print("ok", len(ok), "/", len(rows))
+          missing_pl, goal_miss, team_bad, hard = [], [], [], []
           for r in rows:
               print(r.get("clip_id"), r.get("nhl_type"), r.get("status"), r.get("n_events"),
-                    r.get("has_goal"), r.get("elapsed_s"))
-          need = int(__import__("os").environ.get("QC_N_CLIPS", "3"))
-          missing_pl = []
-          goal_miss, team_bad, hard = [], [], []
-          for r in rows:
-              p = Path(f"nhl_10k_qc/{r['away']}_at_{r['home']}_{r['clip_id']}/playlog.json")
+                    r.get("has_goal"), r.get("goal_teams"), r.get("nhl_side"), r.get("elapsed_s"))
+              p = qc / f"{r['away']}_at_{r['home']}_{r['clip_id']}" / "playlog.json"
               if str(r.get("status", "")).startswith("ok") and not p.exists():
                   missing_pl.append(str(p))
               if str(r.get("nhl_type", "")).lower() == "goal" and not r.get("has_goal"):
@@ -94,12 +130,11 @@ jobs:
               )
           PY
 
-      - name: Upload QC artifacts
+      - name: Upload merged report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: nhl-10k-qc
-          path: |
-            nhl_10k_qc/
+          name: nhl-10k-qc-report
+          path: nhl_10k_qc/qc_report.json
           if-no-files-found: warn
           retention-days: 14

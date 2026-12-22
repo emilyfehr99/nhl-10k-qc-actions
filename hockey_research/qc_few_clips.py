@@ -36,6 +36,9 @@ OUT_W = int(os.environ.get("QC_OUT_WIDTH", "960"))
 SKIP_RENDER = os.environ.get("QC_SKIP_RENDER", "1").strip() not in ("0", "false", "False")
 TIMEOUT_S = float(os.environ.get("CLIP_TIMEOUT_SEC", "1800"))
 STRIDE = int(os.environ.get("QC_STRIDE", "2"))
+# CI matrix: every shard picks the same clips (shared QC_SEED) and runs clips[idx::total].
+SHARD_IDX = int(os.environ.get("QC_SHARD_INDEX", "0"))
+SHARD_TOTAL = max(1, int(os.environ.get("QC_SHARD_TOTAL", "1")))
 
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
@@ -276,6 +279,8 @@ def main():
     clips = pick_clips(N_CLIPS)
     assert clips, "no clips"
     (QC / "selection.json").write_text(json.dumps(clips, indent=2))
+    clips = clips[SHARD_IDX::SHARD_TOTAL]
+    n_expected = len(clips)
     print(
         f"[qc] selected {len(clips)} clips → {QC} skip_render={SKIP_RENDER} timeout={TIMEOUT_S}s stride={STRIDE}",
         flush=True,
@@ -449,9 +454,9 @@ def main():
     ok = [r for r in reports if str(r.get("status", "")).startswith("ok")]
     bad = [r for r in reports if not str(r.get("status", "")).startswith("ok")]
     print(f"[qc] DONE ok={len(ok)}/{len(reports)} bad={[r.get('clip_id') for r in bad]} → {QC / 'qc_report.json'}", flush=True)
-    if bad or len(ok) < len(reports) or len(reports) < N_CLIPS:
+    if bad or len(ok) < len(reports) or len(reports) < n_expected:
         raise SystemExit(
-            f"QC incomplete: ok={len(ok)}/{max(len(reports), N_CLIPS)} "
+            f"QC incomplete: ok={len(ok)}/{max(len(reports), n_expected)} "
             f"bad={[(r.get('clip_id'), r.get('status')) for r in bad]}"
         )
 
