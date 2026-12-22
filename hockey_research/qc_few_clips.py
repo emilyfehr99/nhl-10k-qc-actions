@@ -248,19 +248,44 @@ def run_render(cmd: list[str], env: dict, log_path: Path, timeout_s: float) -> t
     """Run render with logs to file — never PIPE (avoids YOLO stderr deadlock)."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "w") as logf:
-        try:
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                stdout=logf,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout_s,
-            )
-            return proc.returncode, False
-        except subprocess.TimeoutExpired:
-            logf.write(f"\nTimeoutExpired after {timeout_s}s\n")
-            return 124, True
+        proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=subprocess.STDOUT, text=True)
+        t0 = time.time()
+        next_hb = t0 + 60.0
+        while True:
+            try:
+                return proc.wait(timeout=5.0), False
+            except subprocess.TimeoutExpired:
+                pass
+            now = time.time()
+            if now - t0 > timeout_s:
+                proc.kill()
+                proc.wait()
+                logf.write(f"\nTimeoutExpired after {timeout_s}s\n")
+                return 124, True
+            if now >= next_hb:
+                next_hb = now + 60.0
+                print(f"[qc]   +{now - t0:5.0f}s {_heartbeat(proc.pid, log_path)}", flush=True)
+
+
+def _heartbeat(pid: int, log_path: Path) -> str:
+    """Stage + child RSS + swap + load: distinguishes slow inference from memory thrash."""
+    parts = []
+    try:
+        last = [ln for ln in log_path.read_text(errors="ignore").splitlines() if ln.strip()]
+        parts.append(f"stage={last[-1][:60]!r}" if last else "stage=-")
+    except Exception:
+        pass
+    try:
+        for ln in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if ln.startswith("VmRSS:"):
+                parts.append(f"rss={int(ln.split()[1]) // 1024}MB")
+        mi = {ln.split(":")[0]: int(ln.split()[1]) for ln in Path("/proc/meminfo").read_text().splitlines()}
+        parts.append(f"avail={mi.get('MemAvailable', 0) // 1024}MB")
+        parts.append(f"swap_used={(mi.get('SwapTotal', 0) - mi.get('SwapFree', 0)) // 1024}MB")
+        parts.append(f"load={os.getloadavg()[0]:.1f}/{os.cpu_count()}")
+    except Exception:
+        pass
+    return " ".join(parts)
 
 
 def preflight() -> None:

@@ -1,6 +1,10 @@
 name: NHL 3-clip play-log QC
 on:
   workflow_dispatch:
+    inputs:
+      seed:
+        description: "QC_SEED (a prior run_id reproduces its clip picks)"
+        required: false
   push:
     paths:
       - "hockey_research/**"
@@ -61,7 +65,7 @@ jobs:
           HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
           HOCKEY_QC_DIR: ${{ github.workspace }}/nhl_10k_qc
           QC_N_CLIPS: "3"
-          QC_SEED: ${{ github.run_id }}
+          QC_SEED: ${{ inputs.seed || github.run_id }}
           QC_SHARD_INDEX: ${{ matrix.shard }}
           QC_SHARD_TOTAL: "3"
           MAX_CLIP_SEC: "60"
