@@ -5,6 +5,9 @@ on:
       seed:
         description: "QC_SEED (a prior run_id reproduces its clip picks)"
         required: false
+      stride:
+        description: "QC_STRIDE (source is ~60fps: 2=30fps, 4=15fps, 6=10fps)"
+        required: false
   push:
     paths:
       - "hockey_research/**"
@@ -12,7 +15,7 @@ on:
       - ".github/workflows/qc-3clips.yml"
 
 concurrency:
-  group: qc-3clips-${{ github.ref }}
+  group: qc-3clips-${{ github.ref }}-${{ inputs.seed }}-${{ inputs.stride }}
   cancel-in-progress: true
 
 jobs:
@@ -72,7 +75,7 @@ jobs:
           QC_OUT_WIDTH: "960"
           QC_SKIP_RENDER: "1"
           CLIP_TIMEOUT_SEC: "3000"
-          QC_STRIDE: "2"
+          QC_STRIDE: ${{ inputs.stride || '2' }}
         run: |
           lscpu | grep -E "Model name|^CPU\(s\)|Thread|Flags" | cut -c1-300
           python -u run_qc.py
