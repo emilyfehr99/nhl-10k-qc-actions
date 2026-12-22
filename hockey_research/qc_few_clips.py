@@ -190,6 +190,26 @@ def find_cache(clip_dir: Path, cache: Path) -> Path | None:
     return None
 
 
+def choose_events(pipe_ev: Path, rebuild):
+    """Pipeline events.csv is authoritative; rebuild only when it is missing/empty.
+
+    The pipeline detects with a per-camera-segment attack map (broadcast cuts
+    flip which net each team attacks); a global rebuild from tracked CSVs can't
+    see segment boundaries and mis-credits goals (COL@LAK 6382243244112: same
+    5 events, GOAL AWAY in pipeline vs HOME in rebuild; NHL: AWAY).
+    """
+    import pandas as pd
+
+    if pipe_ev.exists() and pipe_ev.stat().st_size > 10:
+        try:
+            pev = pd.read_csv(pipe_ev)
+            if len(pev):
+                return pev
+        except Exception:
+            pass
+    return rebuild()
+
+
 def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str):
     """Recompute events+analytics from tracked CSVs (authoritative vs live-filter)."""
     import pandas as pd
@@ -206,16 +226,7 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str):
     if len(pl) == 0 or len(pkr) == 0:
         raise ValueError(f"empty tracks players={len(pl)} pucks={len(pkr)}")
     pks = EV.sanitize_puck_tracks(pkr, pl)
-    ev = EV.detect_events(pl, pks)
-    # Prefer richer of rebuild vs pipeline (pipeline may be empty after false replay suppress)
-    pipe_ev = cdir / "events.csv"
-    if pipe_ev.exists() and pipe_ev.stat().st_size > 10:
-        try:
-            pev = pd.read_csv(pipe_ev)
-            if len(pev) > len(ev):
-                ev = pev
-        except Exception:
-            pass
+    ev = choose_events(cdir / "events.csv", lambda: EV.detect_events(pl, pks))
     ev.to_csv(clip_dir / "events.csv", index=False)
     ev.to_csv(cdir / "events.csv", index=False)
     fps = 60.0
