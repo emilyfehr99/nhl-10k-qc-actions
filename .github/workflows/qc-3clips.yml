@@ -54,7 +54,7 @@ jobs:
           HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
           HOCKEY_QC_DIR: ${{ github.workspace }}/nhl_10k_qc
           QC_N_CLIPS: "3"
-          MAX_CLIP_SEC: "20"
+          MAX_CLIP_SEC: "60"
           QC_OUT_WIDTH: "960"
           QC_SKIP_RENDER: "1"
           CLIP_TIMEOUT_SEC: "1800"

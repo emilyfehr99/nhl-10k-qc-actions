@@ -28,8 +28,10 @@ from render_modern import _format_event_editorial  # noqa: E402
 QC = Path(os.environ.get("HOCKEY_QC_DIR", str(ROOT / "runs" / "nhl_10k_qc")))
 QC.mkdir(parents=True, exist_ok=True)
 N_CLIPS = int(os.environ.get("QC_N_CLIPS", "3"))
-# Goal highlights often celebrate ~15–18s in; 12s truncates the actual GOAL (GT clip3).
-MAX_CLIP_SEC = float(os.environ.get("MAX_CLIP_SEC", "20"))
+# Goal highlights run ~45-52s with the goal anywhere in the window; a 20s
+# cap truncates clips whose goal lands later (verified: res_map/puck data
+# stop at exactly t=20s and GOAL_MISS clips show the goal beyond it).
+MAX_CLIP_SEC = float(os.environ.get("MAX_CLIP_SEC", "60"))
 OUT_W = int(os.environ.get("QC_OUT_WIDTH", "960"))
 SKIP_RENDER = os.environ.get("QC_SKIP_RENDER", "1").strip() not in ("0", "false", "False")
 TIMEOUT_S = float(os.environ.get("CLIP_TIMEOUT_SEC", "1800"))
