@@ -1305,11 +1305,21 @@ def _display_num(row) -> int:
 
 def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = None) -> tuple[str, str, str]:
     """Return (team_abbrev, clean_title, right_stat) for the editorial broadcast play log."""
-    ev = str(er.get("event", ""))
-    sub = str(er.get("subtype", "") or "")
-    team = str(er.get("team", "") or "")
-    meta = str(er.get("meta", "") or "")
-    t_lbl = (team_names or {}).get(team, team) if team else ""
+    def _s(v) -> str:
+        # CSV round-trip turns "" into NaN, and NaN is truthy ("nan" leaked into the play log)
+        return "" if v is None or (isinstance(v, float) and math.isnan(v)) else str(v)
+
+    ev = _s(er.get("event", ""))
+    sub = _s(er.get("subtype", ""))
+    team = _s(er.get("team", ""))
+    meta = _s(er.get("meta", ""))
+    if team:
+        t_lbl = (team_names or {}).get(team, team)
+    elif ev == "PUCK_BATTLE":
+        names = team_names or {}
+        t_lbl = f"{names.get('HOME', 'HOME')}/{names.get('AWAY', 'AWAY')}"
+    else:
+        t_lbl = ""
 
     sub_c = re.sub(r"#(\d+)", lambda m: f"#{_clean_tid(int(m.group(1)))}", sub)
 
@@ -1370,7 +1380,9 @@ def _format_event_editorial(er: pd.Series, team_names: dict[str, str] | None = N
     if ev == "SHOT_ATTEMPT" and "xG" in kv:
         v_str = kv.get("v", "").replace("mph", " mph")
         outcome = (shot_m.group(2) or kv.get("outcome") or "").upper() if shot_m else (kv.get("outcome") or "")
-        bits = [b for b in (outcome, v_str, f"xG {kv['xG']}" if kv.get("xG") else "") if b]
+        # Fenwick xG: blocked attempts carry none (matches compute_clip_analytics)
+        xg_str = f"xG {kv['xG']}" if kv.get("xG") and outcome != "BLOCKED" else ""
+        bits = [b for b in (outcome, v_str, xg_str) if b]
         stat = " · ".join(bits)
     else:
         stat = kv.get("v") or kv.get("len") or kv.get("dist") or kv.get("dy") or kv.get("dur") or kv.get("gap") or ""

@@ -174,7 +174,7 @@ def playlog_lines(ev):
             "frame": int(er["frame"]),
             "event": er["event"],
             "subtype": er.get("subtype"),
-            "team": team or er.get("team"),
+            "team": team or None,
             "playlog": f"{team} | {title}" + (f" | {stat}" if stat else ""),
             "meta": er.get("meta"),
         })

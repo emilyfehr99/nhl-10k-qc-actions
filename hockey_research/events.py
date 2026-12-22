@@ -33,6 +33,19 @@ def _zone(x: float) -> str:
     return "NZ"
 
 
+def _mark_shot_blocked(events: list[dict], t_shot: float, team: str) -> None:
+    """Outcome is decided at release (SOG/WIDE); a block detected after release overrides it."""
+    for row in reversed(events):
+        if row["event"] != "SHOT_ATTEMPT" or row["team"] != team:
+            continue
+        if abs(float(row["t"]) - round(float(t_shot), 3)) > 1e-3:
+            return
+        sub = str(row["subtype"])
+        row["subtype"] = re.sub(r"_(SOG|WIDE|MISS)$", "", sub) + "_BLOCKED"
+        row["meta"] = re.sub(r"outcome=\w+", "outcome=BLOCKED", str(row.get("meta", "")))
+        return
+
+
 def _infer_attack_nets_from_skater_depth(players: pd.DataFrame) -> dict[str, float]:
     """Fallback attack map: last-man vote per end = defending team at that end."""
     sk = players[players["role_cid"] == 4].dropna(subset=["foot_x_ft"])
@@ -812,6 +825,7 @@ def detect_events(
                     if bdist <= 5.0 and btid >= 0:
                         emit(f1, t1, "BLOCKED_SHOT", f"BY_#{btid}", bteam, btid, x1, y1, f"d={bdist:.1f}ft")
                         last_shot["blocked"] = True
+                        _mark_shot_blocked(events, last_shot["t"], last_shot["team"])
             elif (t1 - last_shot["t"]) > 0.55:
                 last_shot["blocked"] = True
 
@@ -1376,7 +1390,10 @@ def detect_events(
                     else:
                         v_mph_g = 100.0
                     v_mph_g = float(np.clip(v_mph_g, 25.0, 102.0))
-                    xg_g = predict_shot_xg(d_g, ang_g, is_rebound=False, is_rush=True, shot_mph=v_mph_g)
+                    # Same xG inputs as the tracked-shot path: rush only after a real entry, screens from players at release
+                    is_rush_b = (pending_entry is not None and pending_entry["team"] == att_tm and 0.0 <= (rel_pt - pending_entry["t"]) <= 4.0)
+                    n_scr_b = _count_screens(pl_by_frame.get(int(rel_pf), players.iloc[0:0]), (rel_px, rel_py), att_tm, g_tid, gx_s)
+                    xg_g = predict_shot_xg(d_g, ang_g, is_rebound=False, is_rush=is_rush_b, n_screens=n_scr_b, shot_mph=v_mph_g)
                     if d_g <= 16.0:
                         sub_g = "CREASE_SHOT"
                     elif d_g <= 30.0 and abs(rel_py) <= 16.0:
@@ -1385,7 +1402,7 @@ def detect_events(
                         sub_g = "CIRCLE_SHOT"
                     emit(
                         int(rel_pf), rel_pt, "SHOT_ATTEMPT", f"{sub_g}_SOG", att_tm, g_tid, rel_px, rel_py,
-                        f"outcome=SOG,xG={xg_g:.3f},v={v_mph_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush=1,synth=blackout",
+                        f"outcome=SOG,xG={xg_g:.3f},v={v_mph_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush={int(is_rush_b)},scr={n_scr_b},synth=blackout",
                         x_start=rel_px, y_start=rel_py, x_end=gx_s, y_end=y_mouth,
                     )
                     emit(
