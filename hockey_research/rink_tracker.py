@@ -117,24 +117,44 @@ def correct_crease_goalie_teams(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def split_home_away_centers(centers: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return (home_center, away_center) from two Lab cluster centers.
+
+    NHL convention: the HOME team wears white ~85-90% of games, so the
+    whiter cluster (low a/b chroma, high L) is HOME — NOT the darker one.
+    The previous dark=HOME assumption globally swapped teams in every
+    light-home matchup (e.g. MIN whites vs CBJ navy -> goals credited to
+    the wrong side, QC team_mismatch). Chroma picks the neutral/white
+    cluster; L breaks near-ties.
+    """
+    chroma = np.sqrt((centers[:, 1] - 128.0) ** 2 + (centers[:, 2] - 128.0) ** 2)
+    if abs(float(chroma[0] - chroma[1])) >= 6.0:
+        home_i = int(np.argmin(chroma))
+    else:
+        home_i = int(np.argmax(centers[:, 0]))  # lighter cluster -> home
+    return centers[home_i], centers[1 - home_i]
+
+
 def _lab_team_from_centers(
     L: float, a: float, b: float,
     home_c: np.ndarray, away_c: np.ndarray,
     L_mid: float, amb: float,
 ) -> str:
-    """Dark→HOME / light→AWAY with a-channel tie-break in the mid-L band.
+    """Assign HOME/AWAY by proximity to the whiter (home) cluster centroid.
 
-    Important: do NOT fall back to full [2.2L,a,b] Euclidean distance in the mid
-    band — the L weight pulls red mid-tone jerseys toward the light centroid.
+    Direction is dynamic: HOME is whichever side of L_mid the home centroid
+    sits on (usually the high-L/white side, but dark-home alternates flip it).
+    a-channel breaks mid-L ties when the home cluster is redder.
     """
+    home_is_lighter = float(home_c[0]) > float(away_c[0])
     if abs(L - L_mid) >= amb:
-        return "HOME" if L < L_mid else "AWAY"
+        return "HOME" if (L > L_mid) == home_is_lighter else "AWAY"
     a_mid = 0.5 * (float(home_c[1]) + float(away_c[1]))
     home_redder = float(home_c[1]) > float(away_c[1]) + 3.0
-    # Combined score in mid band: darker L and (if applicable) redder a → HOME
-    L_score = (L_mid - L) / max(amb, 1e-3)  # >0 → HOME
+    # L_score > 0 means nearer the home side of L_mid
+    L_score = ((L - L_mid) if home_is_lighter else (L_mid - L)) / max(amb, 1e-3)
     if home_redder:
-        a_score = (a - a_mid) / 8.0  # redder than midpoint → HOME
+        a_score = (a - a_mid) / 8.0  # redder than midpoint -> HOME
         return "HOME" if (L_score + 0.85 * a_score) >= 0.0 else "AWAY"
     return "HOME" if L_score >= 0.0 else "AWAY"
 
@@ -171,8 +191,7 @@ def reclassify_teams_by_lab(df: pd.DataFrame) -> pd.DataFrame:
         out.loc[mask & (out["L"] < med_L), "team"] = "HOME"
         out.loc[mask & (out["L"] >= med_L), "team"] = "AWAY"
         return out
-    home_i = int(np.argmin(centers[:, 0]))
-    home_c, away_c = centers[home_i], centers[1 - home_i]
+    home_c, away_c = split_home_away_centers(centers)
     L_home = float(home_c[0] / 2.2)
     L_away = float(away_c[0] / 2.2)
     if abs(L_away - L_home) < 12.0:
@@ -617,8 +636,7 @@ def track_players_rink_space(
             )
         except Exception:
             return 0
-        home_i = int(np.argmin(centers[:, 0]))
-        home_c, away_c = centers[home_i], centers[1 - home_i]
+        home_c, away_c = split_home_away_centers(centers)
         L_mid = 0.5 * (float(home_c[0]) + float(away_c[0])) / 2.2
         amb = 0.28 * abs(float(away_c[0]) - float(home_c[0])) / 2.2
         if abs(float(away_c[0]) - float(home_c[0])) / 2.2 < 12.0:

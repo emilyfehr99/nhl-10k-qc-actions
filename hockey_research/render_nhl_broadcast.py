@@ -632,7 +632,7 @@ def main() -> None:
             iso_sk = [p for k in range(N) for p in raw_players_per_k[k] if p["role_cid"] == 4 and p["max_iou"] < 0.08]
         sk_pts = np.array([[2.2 * p["L"], p["a"], p["b_lab"]] for p in iso_sk], dtype=np.float32)
         _, _, centers = cv2.kmeans(sk_pts, 2, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.1), 8, cv2.KMEANS_PP_CENTERS)
-        home_c, away_c = centers[int(np.argmin(centers[:, 0]))], centers[int(np.argmax(centers[:, 0]))]
+        home_c, away_c = RT.split_home_away_centers(centers)
         L_mid = 0.5 * (float(home_c[0]) + float(away_c[0])) / 2.2
         L_sep = abs(float(away_c[0]) - float(home_c[0])) / 2.2
         amb = 0.35 * max(L_sep, 1.0)
@@ -658,11 +658,14 @@ def main() -> None:
                 a_med = float(med_v[1])
                 track_L_med[tid] = L_med
                 # Hard L gate outside mid band; in-band use L+a score (avoid L-weighted Euclidean bias)
+                # HOME side of L_mid is dynamic: whiter (home) cluster is usually high-L,
+                # but dark-home alternates flip the direction.
+                home_is_lighter = float(home_c[0]) > float(away_c[0])
                 if L_sep >= 12.0 and abs(L_med - L_mid) >= amb:
-                    track_team[tid] = "HOME" if L_med < L_mid else "AWAY"
+                    track_team[tid] = "HOME" if (L_med > L_mid) == home_is_lighter else "AWAY"
                 else:
                     a_mid = 0.5 * (float(home_c[1]) + float(away_c[1]))
-                    L_score = (L_mid - L_med) / max(amb, 1e-3)
+                    L_score = ((L_med - L_mid) if home_is_lighter else (L_mid - L_med)) / max(amb, 1e-3)
                     if float(home_c[1]) > float(away_c[1]) + 3.0:
                         a_score = (a_med - a_mid) / 8.0
                         track_team[tid] = "HOME" if (L_score + 0.85 * a_score) >= 0.0 else "AWAY"
@@ -915,6 +918,40 @@ def main() -> None:
                     n_of += 1
             if n_of:
                 print(f"SHOT {s_idx} OF-H PROPAGATE: filled {n_of} frames")
+
+            # Per-frame rink-feature fallback for shots where bundle adjustment
+            # failed entirely — NHL clips cut to alternate camera angles
+            # (reverse-side, goal-line, tactical) that have valid rink views but
+            # no transferable player/puck anchors. Independent per-frame solves
+            # with prev_H side-disambiguation; residual + validate gates keep
+            # bad fits out of puck tracking.
+            if not meta.get("ok") or all(h is None for h in H_ba):
+                prev_H = None
+                for j in range(sa - 1, -1, -1):
+                    cand_H = H_i2f_map.get(f_indices[j])
+                    if cand_H is not None:
+                        prev_H = cand_H
+                        break
+                n_fb = 0
+                for i in range(L_shot):
+                    fidx = f_indices[sa + i]
+                    if H_i2f_map.get(fidx) is not None:
+                        continue
+                    rres = RINK.solve_homography_from_features(
+                        s_feats.get(i, {}), (fh, fw),
+                        raw_masks=s_masks.get(i), prev_H=prev_H,
+                    )
+                    if rres is None:
+                        continue
+                    H_cand = np.array(rres["H_image_to_feet"], dtype=np.float64)
+                    res_c = float(rres.get("residual_ft", 99.0))
+                    if res_c < 1.5 and RINK.validate_homography(H_cand, (fh, fw)):
+                        H_i2f_map[fidx] = H_cand
+                        res_map[fidx] = res_c
+                        prev_H = H_cand
+                        n_fb += 1
+                if n_fb:
+                    print(f"SHOT {s_idx} PER-FRAME FALLBACK: {n_fb}/{L_shot} frames calibrated")
 
         # Bridge short strobe-flash shots (<8 frames) that sit between two calibrated shots
         for s_idx, (sa, sb) in enumerate(shots):
@@ -1212,6 +1249,7 @@ def main() -> None:
     ev_parts = []
     live_f_set: set[int] = set()
     live_has_events = False
+    live_has_goal = False
     for s_idx, (sa, sb) in enumerate(shots):
         if (sb - sa) <= 2:
             continue
@@ -1247,9 +1285,11 @@ def main() -> None:
         )
         if is_replay:
             print(f"REPLAY SUPPRESS shot={s_idx} fov={med_fov:.1f}ft res={med_res:.2f} cov={cov:.2f}")
-            # Stop only after we already have live events (post-goal replay). Never let a
-            # preroll-only live_f_set + false zoom gate wipe the actual scoring play.
-            if live_has_events:
+            # Stop only after the GOAL was seen (post-goal celebration/replay
+            # boundary). Routine live events (zone entries, passes) do NOT
+            # mean the play is over — NHL clips cut to uncalibrated alternate
+            # angles mid-play, and bailing here was the GOAL_MISS root cause.
+            if live_has_goal:
                 break
             continue
         if len(sf_s) >= 6:
@@ -1263,8 +1303,10 @@ def main() -> None:
             if len(ev_seg):
                 ev_parts.append(ev_seg)
                 live_has_events = True
-        elif live_has_events:
-            # Uncalibrated cut after real live events ⇒ celebration/replay boundary
+                if (ev_seg["event"] == "GOAL").any():
+                    live_has_goal = True
+        elif live_has_goal:
+            # Uncalibrated cut after the goal ⇒ celebration/replay boundary
             break
     events_df = pd.concat(ev_parts, ignore_index=True).sort_values(["t", "frame"]).reset_index(drop=True) if ev_parts else pd.DataFrame()
     # Live-segment splits can drop mid-clip goals (replay FOV / preroll). Full-window detect wins when richer.
