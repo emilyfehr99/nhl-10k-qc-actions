@@ -1,0 +1,90 @@
+name: Grayscale detector ablation
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "QC_SEED for clip picks"
+        required: false
+
+jobs:
+  ablate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cpu-torch-py311-v1
+      - name: Install deps (CPU torch)
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
+      - name: Fetch weights
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download weights-v2 -R emilyfehr99/nhl-10k-qc-actions -p '*.zip' -D /tmp/wrel
+          unzip -qo "$(ls /tmp/wrel/*.zip | head -1)" -d /tmp/nhl_unz
+          if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then cp -a /tmp/nhl_unz/nhl_weights_bundle/. .; else cp -a /tmp/nhl_unz/. .; fi
+          git checkout -- hockey_research || true
+      - name: Run ablation
+        env:
+          HOCKEY_ROOT: ${{ github.workspace }}
+          HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
+          HOCKEY_QC_DIR: ${{ github.workspace }}/gray_out
+          QC_N_CLIPS: "6"
+          QC_SEED: ${{ inputs.seed || '51112591531' }}
+          QC_SHARD_INDEX: ${{ matrix.shard }}
+          QC_SHARD_TOTAL: "3"
+        run: python -u hockey_research/gray_ablation.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gray-ablation-${{ matrix.shard }}
+          path: gray_out/*.json
+          retention-days: 14
+  summary:
+    needs: ablate
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gray-ablation-*
+          merge-multiple: true
+          path: out
+      - name: Summarize
+        run: |
+          python - <<'PY'
+          import json, glob, os
+          rows = [r for f in glob.glob("out/*.json") for r in json.load(open(f))]
+          agg = {}
+          for r in rows:
+              a = agg.setdefault(r["variant"], dict(fr=0, hit=0, agree=0, uniq=0, conf=[], pl=0, rec=[], s=0.0))
+              a["fr"] += r["frames"]; a["hit"] += r["puck_hit"]; a["agree"] += r["puck_agree_color"]
+              a["uniq"] += r["puck_unique"]; a["conf"].append(r["puck_conf"]); a["pl"] += r["players"]
+              a["rec"].append(r["player_recall_vs_color"]); a["s"] += r["puck_s"]
+          md = ["## Grayscale ablation (detectors only)", "",
+                "| variant | frames | puck hit % | puck conf | agrees w/ color | unique (new) | players | player recall vs color | puck s |",
+                "|---|---|---|---|---|---|---|---|---|"]
+          for k, a in agg.items():
+              md.append(f"| {k} | {a['fr']} | {100*a['hit']/max(a['fr'],1):.0f} | {sum(a['conf'])/len(a['conf']):.2f} | "
+                        f"{a['agree']} | {a['uniq']} | {a['pl']} | {sum(a['rec'])/len(a['rec']):.3f} | {a['s']:.0f} |")
+          md += ["", "```", *[json.dumps(r) for r in rows], "```"]
+          print("\n".join(md))
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(md) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gray-ablation-report
+          path: out/
