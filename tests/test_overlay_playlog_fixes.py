@@ -212,6 +212,45 @@ def test_crease_siege_does_not_hand_the_net_to_the_attackers():
     assert agx.get("HOME") == -89.0 and agx.get("AWAY") == 89.0
 
 
+def _siege_rows(with_upper: bool) -> pd.DataFrame:
+    """ANA@SJS: SJS (HOME, teal) sieges +89 the whole clip, deeper than the ANA D.
+
+    The ANA goalie's upper-body Lab matches ANA skaters (measured 129/137/129 vs 137/137/129);
+    skater depth alone votes HOME owns the crease and flips the goal to ANA.
+    """
+    up = {"HOME": (96.0, 122.0, 120.0), "AWAY": (134.0, 141.0, 131.0), "G": (131.0, 139.0, 130.0)}
+    rows = []
+    for f in range(0, 120, 2):
+        g = {"frame": f, "t": f / 60, "track_id": 13, "team": "HOME", "role_cid": 3,
+             "foot_x_ft": 86.0, "foot_y_ft": 0.5, "L": 129.0, "a": 137.0, "b_lab": 129.0}
+        rows.append(g | (dict(zip(("L_up", "a_up", "b_up"), up["G"])) if with_upper else {}))
+        for i, (tm, x, y) in enumerate([("HOME", 88.0, -3.0), ("HOME", 84.0, 5.0), ("HOME", 70.0, -8.0),
+                                        ("AWAY", 76.0, 2.0), ("AWAY", 72.0, -5.0), ("AWAY", 60.0, 9.0)]):
+            r = {"frame": f, "t": f / 60, "track_id": 20 + i, "team": tm, "role_cid": 4,
+                 "foot_x_ft": x, "foot_y_ft": y, "L": 80.0 if tm == "HOME" else 142.0,
+                 "a": 121.0 if tm == "HOME" else 136.0, "b_lab": 120.0 if tm == "HOME" else 129.0}
+            rows.append(r | (dict(zip(("L_up", "a_up", "b_up"), up[tm])) if with_upper else {}))
+    return pd.DataFrame(rows)
+
+
+def test_crease_goalie_upper_lab_beats_attacker_siege():
+    out = RT.correct_crease_goalie_teams(_siege_rows(with_upper=True))
+    assert (out[(out["track_id"] == 13) & (out["role_cid"] == 3)]["team"] == "AWAY").all()
+    agx = EV._infer_attack_nets(_siege_rows(with_upper=True))
+    assert agx == {"HOME": 89.0, "AWAY": -89.0}
+
+
+def test_crease_goalie_falls_back_to_depth_without_upper_lab():
+    assert RT.crease_defenders_from_goalie_lab(_siege_rows(with_upper=False)) is None
+
+
+def test_crease_goalie_upper_lab_ambiguous_defers():
+    df = _siege_rows(with_upper=True)
+    gm = df["role_cid"] == 3
+    df.loc[gm, ["L_up", "a_up", "b_up"]] = (115.0, 131.0, 125.0)
+    assert RT.crease_defenders_from_goalie_lab(df) is None
+
+
 def test_playlog_shows_pass_route_and_does_not_truncate_nhl_ids():
     row = pd.Series({
         "event": "PASS_COMPLETE", "subtype": "S02->S05", "team": "HOME",

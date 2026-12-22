@@ -126,6 +126,9 @@ def _infer_attack_nets(players: pd.DataFrame) -> dict[str, float]:
     """Infer each team's attacking goal-line x (+89.0 or -89.0) from crease goalies (+ skater-depth fallback)."""
     try:
         import rink_tracker as RT
+        lab_def = RT.crease_defenders_from_goalie_lab(players)
+        if lab_def is not None:
+            return {tm: -89.0 * end for end, tm in lab_def.items()}
         players = RT.correct_crease_goalie_teams(players)
     except Exception:
         pass

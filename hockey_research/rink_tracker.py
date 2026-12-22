@@ -79,11 +79,70 @@ def _crease_owner_team_from_skaters(sk_df: pd.DataFrame, gx: float) -> str | Non
     return "HOME" if med_h >= med_a else "AWAY"
 
 
+UPPER_LAB = ("L_up", "a_up", "b_up")
+
+
+def crease_defenders_from_goalie_lab(df: pd.DataFrame, min_score: float = 10.0) -> dict[int, str] | None:
+    """{+1/-1: team defending that end} from crease goalie upper-body Lab vs skater upper-body Lab.
+
+    Shoulder/chest crop (box 6-30%) excludes leg pads, so goalie jersey Lab matches its own
+    skaters (11/11 goalie tracks on 5 clips). Skater depth is biased in goal clips: the scoring
+    team sieges the crease (ANA@SJS: SJS at the net front out-voted 71:23, flipping attack nets).
+    Returns None when upper Lab is absent or the evidence is weak, so callers fall back to depth.
+    """
+    if df is None or not len(df) or any(c not in df.columns for c in UPPER_LAB + ("role_cid", "team", "foot_x_ft")):
+        return None
+    real = df[df[list(UPPER_LAB)].notna().all(axis=1)]
+    if "bridged" in real.columns:
+        real = real[real["bridged"].fillna(0).astype(int) == 0]
+    sk = real[(real["role_cid"] == 4) & real["team"].isin(["HOME", "AWAY"])]
+    cen = {}
+    for tm in ("HOME", "AWAY"):
+        g = sk[sk["team"] == tm]
+        if len(g) < 20:
+            return None
+        cen[tm] = g[list(UPPER_LAB)].median().to_numpy(dtype=np.float64)
+    w = np.array([0.5, 1.0, 1.0])
+    gl = real[(real["role_cid"] == 3) & real["foot_x_ft"].notna()]
+    if "foot_y_ft" in gl.columns:
+        gl = gl[gl["foot_y_ft"].abs() <= 14.0]
+    gl = gl[gl["foot_x_ft"].abs() >= 74.0]
+    if not len(gl) or "track_id" not in gl.columns:
+        return None
+    # score > 0: HOME defends +x
+    score = 0.0
+    for _, g in gl.groupby("track_id"):
+        if len(g) < 8:
+            continue
+        lab = g[list(UPPER_LAB)].median().to_numpy(dtype=np.float64)
+        d_h = float(np.linalg.norm((lab - cen["HOME"]) * w))
+        d_a = float(np.linalg.norm((lab - cen["AWAY"]) * w))
+        lo, hi = min(d_h, d_a), max(d_h, d_a)
+        if hi < 1.4 * lo or hi - lo < 6.0:
+            continue
+        end = 1.0 if float(g["foot_x_ft"].median()) > 0 else -1.0
+        is_home = d_h < d_a
+        score += (1.0 if is_home else -1.0) * end * len(g) * min(1.0, (hi - lo) / 15.0)
+    if abs(score) < min_score:
+        return None
+    home_end = 1 if score > 0 else -1
+    return {home_end: "HOME", -home_end: "AWAY"}
+
+
 def correct_crease_goalie_teams(df: pd.DataFrame) -> pd.DataFrame:
-    """Post-hoc: lock crease goalie HOME/AWAY from skater depth (safe on cached tracks)."""
+    """Post-hoc: lock crease goalie HOME/AWAY from upper-body Lab, else skater depth (safe on cached tracks)."""
     if df is None or not len(df) or "role_cid" not in df.columns:
         return df
     out = df.copy()
+    lab_def = crease_defenders_from_goalie_lab(out)
+    if lab_def is not None and "track_id" in out.columns:
+        gl = out[(out["role_cid"] == 3) & out["foot_x_ft"].notna()]
+        for tid, grp in gl.groupby("track_id"):
+            gx = float(grp["foot_x_ft"].median())
+            gy = float(grp["foot_y_ft"].median()) if "foot_y_ft" in grp.columns else 0.0
+            if abs(gx) >= 74.0 and abs(gy) <= 14.0:
+                out.loc[(out["track_id"] == tid) & (out["role_cid"] == 3), "team"] = lab_def[1 if gx > 0 else -1]
+        return out
     sk = out[out["role_cid"] == 4]
     gl_mask = (out["role_cid"] == 3) & out["foot_x_ft"].notna() & out["foot_y_ft"].notna()
     gl = out.loc[gl_mask]
@@ -773,9 +832,8 @@ def track_players_rink_space(
 
     # First-principles goalie validation:
     # 1) A real goalie stays in/near the goal crease (|x| >= 74 ft, |y| <= 14 ft); reclassify mid-ice crouching skaters as skaters!
-    # 2) NEVER assign crease goalie team from goalie torso Lab — pads/masks invert HOME/AWAY vs skaters
-    #    (CHI@FLA: FLA goalie L≈145 → AWAY, flips attack nets → wrong entry/shot/D_TO_D teams).
-    #    Own the crease by skater depth: defending team sits deeper toward that goal line.
+    # 2) Never use the mid-torso Lab for crease goalies — pads invert HOME/AWAY (CHI@FLA: L≈145 → AWAY).
+    #    Upper-body Lab (pads excluded) decides when confident; skater depth is the fallback.
     sk_rows = [r for t in all_tracks if t.role == 4 for r in t.history]
     sk_df = pd.DataFrame(sk_rows) if sk_rows else pd.DataFrame()
     for tr in all_tracks:
@@ -787,8 +845,14 @@ def track_players_rink_space(
             tr.role = 4
             for r in tr.history:
                 r["role_cid"] = 4
+    lab_rows = [dict(r, track_id=i, team=t.team, role_cid=t.role)
+                for i, t in enumerate(all_tracks) if t.role in (3, 4) for r in t.history]
+    lab_def = crease_defenders_from_goalie_lab(pd.DataFrame(lab_rows)) if lab_rows else None
+    for tr in all_tracks:
+        if tr.role != 3:
             continue
-        tm = _crease_owner_team_from_skaters(sk_df, gx_med)
+        gx_med = float(np.median([r["foot_x_ft"] for r in tr.history]))
+        tm = lab_def[1 if gx_med > 0 else -1] if lab_def else _crease_owner_team_from_skaters(sk_df, gx_med)
         if tm in ("HOME", "AWAY"):
             tr.team = tm
             for r in tr.history:

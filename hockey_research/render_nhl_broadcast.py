@@ -122,6 +122,20 @@ def _apply_continuous_puck_belief(
     return out
 
 
+def _crop_lab(fr, x1, y1, x2, y2, fx1: float, fx2: float, fy1: float, fy2: float) -> np.ndarray:
+    """Median Lab of a box sub-crop (fractions of box w/h), dropping ice fringe when >=30% non-ice."""
+    fh, fw = fr.shape[:2]
+    w, h = x2 - x1, y2 - y1
+    crop = fr[int(max(0, y1 + fy1 * h)):int(min(fh, y1 + fy2 * h)), int(max(0, x1 + fx1 * w)):int(min(fw, x1 + fx2 * w))]
+    if crop.size < 9:
+        return np.array([128.0, 128.0, 128.0], dtype=np.float32)
+    lab_px = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+    hsv_px = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV).reshape(-1, 3)
+    non_ice = ~((hsv_px[:, 1] < 20) & (hsv_px[:, 2] > 205))
+    use_px = lab_px[non_ice] if np.mean(non_ice) >= 0.30 else lab_px
+    return np.median(use_px, axis=0)
+
+
 def _bench_model(m, imgsz: int, n: int = 3) -> float:
     """Median seconds per 2-frame batch on a synthetic 720p frame (after warmup)."""
     fr = np.random.default_rng(0).integers(0, 255, (720, 1280, 3), dtype=np.uint8)
@@ -632,24 +646,16 @@ def main() -> None:
                     fx_px = 0.5 * (x1 + x2)
                     fy_px = y2 - 0.04 * (y2 - y1)
                     # Tight inner torso core (avoids white ice edges & shoulder pads)
-                    tx1, tx2 = int(max(0, x1 + 0.30 * (x2 - x1))), int(min(fw, x1 + 0.70 * (x2 - x1)))
-                    ty1, ty2 = int(max(0, y1 + 0.22 * (y2 - y1))), int(min(fh, y1 + 0.48 * (y2 - y1)))
-                    crop = fr[ty1:ty2, tx1:tx2]
-                    if crop.size >= 9:
-                        lab_px = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
-                        hsv_px = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV).reshape(-1, 3)
-                        # Drop pure-ice background fringes if >=30% non-ice pixels exist
-                        non_ice = ~((hsv_px[:, 1] < 20) & (hsv_px[:, 2] > 205))
-                        use_px = lab_px[non_ice] if np.mean(non_ice) >= 0.30 else lab_px
-                        lab = np.median(use_px, axis=0)
-                    else:
-                        lab = np.array([128.0, 128.0, 128.0], dtype=np.float32)
+                    lab = _crop_lab(fr, x1, y1, x2, y2, 0.30, 0.70, 0.22, 0.48)
+                    # Shoulders/chest: above goalie leg pads (crease goalie team)
+                    lab_up = _crop_lab(fr, x1, y1, x2, y2, 0.25, 0.75, 0.06, 0.30)
                     prows.append({
                         "frame": fidx, "t": t_sec, "track_id": int(tid) + s_idx * 1000, "role_cid": int(c),
                         "shot_idx": int(s_idx),
                         "x1": float(x1), "y1": float(y1), "x2": float(x2), "y2": float(y2),
                         "foot_x_px": float(fx_px), "foot_y_px": float(fy_px),
                         "L": float(lab[0]), "a": float(lab[1]), "b_lab": float(lab[2]),
+                        "L_up": float(lab_up[0]), "a_up": float(lab_up[1]), "b_up": float(lab_up[2]),
                         "max_iou": float(max_ov),
                     })
                 raw_players_per_k[k] = prows
