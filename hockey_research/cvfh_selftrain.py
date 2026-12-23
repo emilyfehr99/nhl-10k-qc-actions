@@ -33,6 +33,9 @@ CID = {n: i for i, n in enumerate(NAMES)}
 MIN_LINE_PX = 6  # proto masks are 1/4 resolution; thinner strips vanish from the loss
 MIN_COMPONENT_PX = 40
 GOOD_METHODS = ("ba_ptz",)
+# Run 51233030274: full fine-tune gained +0.04 target mAP50 but lost 0.21 on other arenas (forgetting).
+FREEZE_LAYERS = 10  # YOLOv8 backbone; only neck + seg head adapt to the new broadcast
+REPLAY_OVERSAMPLE = 2
 MAX_RES_FT = 1.0
 
 
@@ -255,7 +258,9 @@ def build(args) -> None:
                 mk = model_masks(model, fr)
                 if "Rink" not in mk:
                     continue
-                _write(ds, split, f"r{cid}_{int(f):05d}", fr, masks_to_yolo(mk, fr.shape[:2]))
+                lab = masks_to_yolo(mk, fr.shape[:2])
+                for rep in range(REPLAY_OVERSAMPLE if split == "train" else 1):
+                    _write(ds, split, f"r{cid}_{int(f):05d}_{rep}", fr, lab)
                 n_r += 1
             c.release()
             mp4.unlink(missing_ok=True)
@@ -275,7 +280,7 @@ def train(args) -> None:
     m = YOLO(args.weights)
     proj = Path(args.project).resolve()  # relative projects get rehomed under ultralytics' runs_dir
     m.train(data=str((Path(args.data) / "data.yaml").resolve()), epochs=args.epochs, imgsz=640, batch=args.batch,
-            device="cpu", workers=2, patience=args.patience, lr0=0.002, warmup_epochs=1, project=str(proj), name="ft",
+            device="cpu", workers=2, patience=args.patience, lr0=0.001, warmup_epochs=1, freeze=FREEZE_LAYERS, project=str(proj), name="ft",
             exist_ok=True, plots=False, verbose=False, flipud=0.0, fliplr=0.5, mosaic=0.5)
     dst = proj / "ft" / "weights" / "best.pt"
     best = Path(getattr(m.trainer, "best", "") or "")
@@ -321,8 +326,8 @@ def main() -> None:
     b.add_argument("--weights", required=True)
     b.add_argument("--out", required=True)
     b.add_argument("--max-target", type=int, default=900)
-    b.add_argument("--replay-arenas", type=int, default=10)
-    b.add_argument("--replay-frames", type=int, default=24)
+    b.add_argument("--replay-arenas", type=int, default=20)
+    b.add_argument("--replay-frames", type=int, default=30)
     t = sub.add_parser("train")
     t.add_argument("--data", required=True)
     t.add_argument("--weights", required=True)
