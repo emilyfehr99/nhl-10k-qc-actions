@@ -2,9 +2,9 @@
 """Full-game run: NHL condensed game (all live play, stoppages removed) split across N runners.
 
 shard    : download the game's condensed video, render chunk CHUNK_IDX ([i*L, (i+1)*L) + overlap) → chunk_<i>.json
-scorebug : read the scorebug over the whole video once → scorebug.json (chunk edges would cut score baselines)
-summary  : merge chunks (each event owned by the chunk whose core range holds its frame), reconcile GOALs with
-           scorebug score changes, score vs NHL play-by-play.
+scorebug : read the scorebug over the whole video once → scorebug.json (grading answer key)
+summary  : merge chunks (each event owned by the chunk whose core range holds its frame), grade vs NHL
+           play-by-play; the scorebug is only an answer key (goal times, visible shots), never an input.
 """
 from __future__ import annotations
 
@@ -157,11 +157,11 @@ def summary() -> None:
         import scorebug as SB
 
         sb = json.loads(sb_path.read_text())
-        n0 = int((ev["event"] == "GOAL").sum()) if len(ev) else 0
-        ev, _added = SB.reconcile_goals(ev, sb["changes"], sb["rows"], float(sb["fps"]))
-        n1 = int((ev["event"] == "GOAL").sum()) if len(ev) else 0
-        sb_line = (f"scorebug: {len(sb['rows'])} reads, score changes "
-                   f"{[(round(c['t_change'], 1), c['team'], c['score']) for c in sb['changes']]} · GOAL rows {n0} → {n1}")
+        truth = [(round(SB.goal_time(sb["rows"], c)[0], 1), c["team"]) for c in sb["changes"]]
+        dg = [(float(r.t), str(r.team)) for r in ev.itertuples() if r.event == "GOAL"] if len(ev) else []
+        tp = sum(1 for t, tm in truth if any(tm == d_tm and abs(t - d_t) <= 6.0 for d_t, d_tm in dg))
+        sb_line = (f"goal truth (scorebug answer key, not used for detection): {truth} · "
+                   f"detected-goal recall {tp}/{len(truth)} · false goals {max(0, len(dg) - tp)}")
     if len(ev):
         ev = ev.sort_values("frame")
         for r in ev.itertuples():
