@@ -69,3 +69,29 @@ def test_scorebug_tokens_merge_abbrev_and_score():
     assert SB._team_tok("TB", SB._names("TBL")) == "TB"
     assert SB._team_tok("MTLX", SB._names("MTL")) is None
     assert SB._clock_secs("7.9") == 7.9 and SB._clock_secs("17:39") == 1059
+
+
+def test_scorebug_rejects_sog_row_steps_while_clock_runs():
+    # NYI@PIT full game: OCR read the SOG row (6, 7, ...) as scores; SOG ticks during live play.
+    rows = _rows([(t, 6 + (t >= 5.0), 5, 700 - int(t)) for t in [x * 0.5 for x in range(0, 20)]])
+    assert SB.score_changes(rows) == []
+
+
+def test_scorebug_condensed_edit_jump_counts_as_goal():
+    # Condensed game: goal at clock 997, edit cuts to the next faceoff with the clock already running.
+    rows = _rows([(30.0, None, 0, 1000), (31.0, None, 0, 999), (32.0, None, 0, 997), (33.0, None, 1, 980),
+                  (33.5, None, 1, 979), (34.0, None, 1, 979), (34.5, None, 1, 978)])
+    ch = SB.score_changes(rows)
+    assert [(c["team"], c["score"]) for c in ch] == [("HOME", 1)]
+
+
+def test_scorebug_drops_unclaimed_goal_when_bug_readable_after():
+    rows = _rows([(t, 1, 2, 900 - int(t)) for t in range(0, 120)])
+    ev, _ = SB.reconcile_goals(pd.DataFrame([_goal(40.0, "AWAY")]), [], rows, 59.94)
+    assert (ev["event"] == "GOAL").sum() == 0
+
+
+def test_scorebug_parses_merged_pit_bug_tokens():
+    assert SB._team_in_tok("NYI OPIT1", SB._names("PIT"))[0] == "PIT"
+    assert SB._team_in_tok("NYI OPIT1", SB._names("NYI"))[0] == "NYI"
+    assert SB._team_in_tok("NYI 2PIT 3", SB._names("PIT")) == ("PIT", 5, 10)

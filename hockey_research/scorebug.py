@@ -60,29 +60,49 @@ def _rec(ocr, roi: np.ndarray, r, pad_x: float, pad_y: float, scale: float):
     return (str(res[0][0]).strip(), float(res[0][1])) if res else None
 
 
-def _score_cell_right_of(box, tok: str, name: str) -> tuple[float, float, float, float]:
-    """Score cell right of the abbrev; OCR often merges them ("MTL 2"), then split the box."""
-    x1, y1, x2, y2 = _rect(box)
-    h = max(6.0, y2 - y1)
-    if len(tok) > len(name):
-        xs = x1 + (x2 - x1) * len(name) / len(tok)
-        return xs, y1, x2 + 0.3 * h, y2
-    return x2, y1, x2 + 1.6 * h, y2
+SCORE_FIX = str.maketrans({"O": "0", "o": "0", "D": "0", "I": "1", "l": "1", "|": "1"})
+
+
+def _team_in_tok(tok: str, names: set[str]) -> tuple[str, int, int] | None:
+    """(name, start char, end char of its score) when a team abbrev appears in an OCR token.
+    OCR merges bug rows ("NYI 2PIT 3", "NYIOF" = "NYI 0"), so search inside the token."""
+    for n in sorted(names, key=len, reverse=True):
+        for m in re.finditer(re.escape(n), tok):
+            prev_ok = m.start() == 0 or not tok[m.start() - 1].isalpha() or tok[m.start() - 1] in "OoDIl"
+            sc = re.match(r"\s*([0-9OoDIl|]{1,2})", tok[m.end():])
+            if sc and prev_ok:
+                return n, m.start(), m.end() + sc.end()
+            if tok == n:
+                return n, 0, len(n)
+    return None
 
 
 def _team_tok(t: str, names: set[str]) -> str | None:
-    for n in sorted(names, key=len, reverse=True):
-        if t == n or (t.startswith(n) and re.fullmatch(r"\s*\d{1,2}", t[len(n):])):
-            return n
-    return None
+    hit = _team_in_tok(t, names)
+    return hit[0] if hit else None
+
+
+def _score_cell(box, tok: str, hit: tuple[str, int, int]) -> tuple[float, float, float, float]:
+    """Score cell for a team abbrev: right of the box, or split out of a merged token."""
+    x1, y1, x2, y2 = _rect(box)
+    h = max(6.0, y2 - y1)
+    name, a, b = hit
+    if b == a + len(name) and len(tok) == len(name):
+        return x2, y1, x2 + 1.6 * h, y2
+    cw = (x2 - x1) / max(1, len(tok))
+    xs = x1 + cw * (a + len(name))
+    return xs, y1, max(x1 + cw * b, xs + 0.5 * h) + 0.15 * h, y2
 
 
 def _read_score(ocr, roi: np.ndarray, r) -> tuple[int, float] | None:
     h = max(6.0, r[3] - r[1])
     got = _rec(ocr, roi, r, 0.0, 0.35 * h, 4.0)
-    if not got or not got[0].isdigit() or len(got[0]) > 2:
+    if not got:
         return None
-    return int(got[0]), got[1]
+    txt = got[0].replace(" ", "").translate(SCORE_FIX)
+    if not txt.isdigit() or len(txt) > 2:
+        return None
+    return int(txt), got[1]
 
 
 def locate(ocr, fr: np.ndarray, home: str, away: str) -> dict | None:
@@ -96,17 +116,21 @@ def locate(ocr, fr: np.ndarray, home: str, away: str) -> dict | None:
             continue
         toks = [(box, str(txt).strip().upper(), float(cf)) for box, txt, cf in res]
         loc: dict = {"y0": y0, "y1": y1}
-        hb = next(((b, t, _team_tok(t, hn)) for b, t, _ in toks if _team_tok(t, hn)), None)
-        ab = next(((b, t, _team_tok(t, an)) for b, t, _ in toks if _team_tok(t, an)), None)
+        hb = next(((b, t, _team_in_tok(t, hn)) for b, t, _ in toks if _team_in_tok(t, hn)), None)
+        ab = next(((b, t, _team_in_tok(t, an)) for b, t, _ in toks if _team_in_tok(t, an)), None)
         ck = next((b for b, t, c in toks if c >= 0.80 and _clock_secs(t) is not None), None)
         if ck is not None:
             loc["clock"] = _rect(ck)
         if hb is not None and ab is not None:
-            loc.update(home=_score_cell_right_of(*hb), away=_score_cell_right_of(*ab),
+            loc.update(home=_score_cell(*hb), away=_score_cell(*ab),
                        anchor=_rect(hb[0]), anchor_ok=hn)
             return loc
+        if hb is not None or ab is not None:
+            continue  # abbrev bug with an unreadable partner row: never guess from other digits
         per = next((b for b, t, _ in toks if PERIOD_RE.match(t)), None)
-        digs = [(_rect(b), t) for b, t, c in toks if t.isdigit() and len(t) <= 2 and c >= 0.8]
+        shot_rows = [_rect(b) for b, t, _ in toks if any(k in t.replace(" ", "") for k in ("SHOT", "SOG", "GOAL", "OTS"))]
+        on_shot_row = lambda r: any(abs(0.5 * (r[1] + r[3]) - 0.5 * (q[1] + q[3])) < 0.6 * (q[3] - q[1]) for q in shot_rows)  # noqa: E731
+        digs = [(_rect(b), t) for b, t, c in toks if t.isdigit() and len(t) <= 2 and c >= 0.8 and not on_shot_row(_rect(b))]
         if per is None or len(digs) < 2:
             continue
         hmax = max(r[3] - r[1] for r, _ in digs)
@@ -138,6 +162,13 @@ def read_frame(ocr, fr: np.ndarray, loc: dict) -> dict:
     }
 
 
+def _accept(v: tuple[int, float] | None) -> int | None:
+    """Thin/round glyphs ("0") score low in recognition even when right; min_hold guards noise."""
+    if not v:
+        return None
+    return v[0] if v[1] >= 0.5 or (v[0] == 0 and v[1] >= 0.2) else None
+
+
 def read_series(video: str, start: int, end: int, home: str, away: str, every_s: float = 0.5,
                 relocate_s: float = 2.0) -> list[dict]:
     cap = cv2.VideoCapture(str(video))
@@ -164,8 +195,8 @@ def read_series(video: str, start: int, end: int, home: str, away: str, every_s:
             if r and (r["home"] or r["away"]):
                 rows.append({
                     "frame": f, "t": f / fps,
-                    "home": r["home"][0] if r.get("home") and r["home"][1] >= 0.5 else None,
-                    "away": r["away"][0] if r.get("away") and r["away"][1] >= 0.5 else None,
+                    "home": _accept(r.get("home")),
+                    "away": _accept(r.get("away")),
                     "clock": r.get("clock"),
                 })
         elif not cap.grab():
@@ -175,12 +206,26 @@ def read_series(video: str, start: int, end: int, home: str, away: str, every_s:
     return rows
 
 
+def _clock_running(rows: list[dict], t: float, span_s: float = 3.0) -> bool | None:
+    """Did the clock run continuously across t? In live play clock + video time is constant.
+    A goal breaks it: the clock freezes, or the edit jumps to the next faceoff. None if unread."""
+    pts = [(r["t"], r["clock"]) for r in rows if abs(r["t"] - t) <= span_s and r.get("clock") is not None]
+    if len(pts) < 3 or not any(pt < t for pt, _ in pts) or not any(pt >= t for pt, _ in pts):
+        return None
+    cs = [c for _, c in pts]
+    if max(cs) - min(cs) < 2:
+        return False
+    k = [c + pt for pt, c in pts]
+    return max(k) - min(k) <= 2.0
+
+
 def score_changes(rows: list[dict], min_hold: int = 2) -> list[dict]:
-    """Stable +1 steps per side. A value counts once seen on `min_hold` consecutive reads."""
+    """Stable +1 steps per side. A step while the clock runs continuously is noise (e.g. the
+    SOG row); a broken clock (frozen or edited) lets a single prior read serve as baseline."""
     out = []
     for side in ("home", "away"):
         stable, run_v, run_n, run_first = None, None, 0, None
-        last_stable_t = None
+        last_stable_t, weak = None, None  # weak = (value, t) seen once before any stable value
         for r in rows:
             v = r.get(side)
             if v is None:
@@ -188,18 +233,28 @@ def score_changes(rows: list[dict], min_hold: int = 2) -> list[dict]:
             if v == run_v:
                 run_n += 1
             else:
+                if stable is None and run_v is not None and run_n == 1:
+                    weak = (run_v, run_first["t"])
                 run_v, run_n, run_first = v, 1, r
             if run_n < min_hold:
                 if v == stable:
                     last_stable_t = r["t"]
                 continue
-            if stable is None:
+            base = stable
+            if base is None and weak is not None and v == weak[0] + 1:
+                base, last_stable_t = weak[0], weak[1]
+            if base is None:
                 stable = v
-            elif v == stable + 1:
+            elif v == base + 1:
+                running = _clock_running(rows, run_first["t"])
+                if running is True or (stable is None and running is not False):
+                    if stable is None or run_n >= 6:
+                        stable = v  # persistent new value: rebase without claiming a goal
+                    continue
                 out.append({"team": "HOME" if side == "home" else "AWAY", "t_change": run_first["t"],
                             "t_prev": last_stable_t, "score": v})
                 stable = v
-            elif v != stable:
+            elif v != base:
                 continue  # misread or reset: never move the baseline backwards on noise
             last_stable_t = r["t"]
     return sorted(out, key=lambda c: c["t_change"])
@@ -256,8 +311,19 @@ def reconcile_goals(events, changes: list[dict], rows: list[dict], fps: float, w
             "x_start_ft": nan, "y_start_ft": nan, "x_end_ft": nan, "y_end_ft": nan,
             "meta": f"synth=scorebug,score={ch['score']},t_change={ch['t_change']:.1f}",
         })
-    # A later GOAL in the same stoppage (clock never ran again) is a replay of a claimed goal.
+    # Unclaimed GOALs with the bug readable well after them never moved the score; a later
+    # GOAL in the same stoppage (clock never ran again) is a replay of a claimed goal.
     dropped = []
+    claimed_t = {round(tc, 3) for tc, _ in claimed}
+    if len(ev):
+        for i in ev.index[ev["event"] == "GOAL"]:
+            t, tm = float(ev.at[i, "t"]), str(ev.at[i, "team"])
+            if round(t, 3) in claimed_t or "synth=scorebug" in str(ev.at[i, "meta"]):
+                continue
+            side = "home" if tm == "HOME" else "away"
+            later = [r for r in rows if t + lag_s <= r["t"] <= t + lag_s + 30.0 and r.get(side) is not None]
+            if len(later) >= 3:
+                dropped.append(i)  # a real goal's score change would have claimed it within lag_s
     if len(ev) and claimed:
         for i in ev.index[ev["event"] == "GOAL"]:
             t = float(ev.at[i, "t"])
@@ -266,11 +332,11 @@ def reconcile_goals(events, changes: list[dict], rows: list[dict], fps: float, w
                     continue
                 between = [r["clock"] for r in rows if tc < r["t"] <= t and r.get("clock") is not None]
                 after = [r["clock"] for r in rows if r["t"] > tc and r.get("clock") is not None]
-                if all(c == frozen for c in between) and frozen in after:
+                if all(c == frozen for c in between) and frozen in after and i not in dropped:
                     dropped.append(i)
                     break
-        if dropped:
-            ev = ev.drop(index=dropped)
+    if dropped:
+        ev = ev.drop(index=dropped)
     if added:
         ev = pd.concat([ev, pd.DataFrame(added)], ignore_index=True) if len(ev) else pd.DataFrame(added)
     if added or dropped:

@@ -66,8 +66,31 @@ jobs:
             full_game/cache_*/players_tracked.csv
           retention-days: 14
 
+  scorebug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: pip install opencv-python-headless numpy pandas scipy pillow requests rapidocr-onnxruntime
+      - name: Read scorebug over the whole game
+        env:
+          HOCKEY_ROOT: ${{ github.workspace }}
+          HOCKEY_QC_DIR: ${{ github.workspace }}/full_game
+          FG_OUT: ${{ github.workspace }}/full_game
+          FG_GAME_ID: ${{ inputs.game_id || '2025020013' }}
+        run: python -u hockey_research/full_game.py scorebug
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fg-scorebug
+          path: full_game/scorebug.json
+          retention-days: 14
+
   summary:
-    needs: chunk
+    needs: [chunk, scorebug]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -78,7 +101,7 @@ jobs:
       - run: pip install pandas opencv-python-headless numpy scipy pillow
       - uses: actions/download-artifact@v4
         with:
-          pattern: fg-chunk-*
+          pattern: fg-*
           merge-multiple: true
           path: full_game
       - name: Merge + score vs NHL

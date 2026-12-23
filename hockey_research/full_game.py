@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Full-game run: NHL condensed game (all live play, stoppages removed) split across N runners.
 
-shard   : download the game's condensed video, render chunk CHUNK_IDX ([i*L, (i+1)*L) + overlap) → chunk_<i>.json
-summary : merge chunks (each event owned by the chunk whose core range holds its frame), score vs NHL play-by-play.
+shard    : download the game's condensed video, render chunk CHUNK_IDX ([i*L, (i+1)*L) + overlap) → chunk_<i>.json
+scorebug : read the scorebug over the whole video once → scorebug.json (chunk edges would cut score baselines)
+summary  : merge chunks (each event owned by the chunk whose core range holds its frame), reconcile GOALs with
+           scorebug score changes, score vs NHL play-by-play.
 """
 from __future__ import annotations
 
@@ -63,7 +65,7 @@ def shard(idx: int) -> None:
         "--video", str(mp4), "--start", str(s), "--end", str(e), "--stride", str(STRIDE),
         "--batch-size", "2", "--home", m["home"], "--away", m["away"],
         "--cache-dir", str(cache), "--out", str(OUT / f"overlay_{idx}.mp4"), "--out-width", "960",
-        "--fast", "--puck-imgsz", "960", "--skip-render",
+        "--fast", "--puck-imgsz", "960", "--skip-render", "--scorebug", "0",
     ]
     env = dict(os.environ, HOCKEY_WEIGHTS_DIR=str(ROOT), PYTHONUNBUFFERED="1")
     print(f"[fg] game={GAME_ID} {m['away']}@{m['home']} chunk {idx}/{N_CHUNKS} frames {s}-{e} core {c0}-{c1} fps={fps:.2f}", flush=True)
@@ -88,6 +90,25 @@ def shard(idx: int) -> None:
     print(f"[fg] chunk {idx} rc={rc} timeout={timed_out} events={len(rec['events'])} elapsed={rec['elapsed_s']}s", flush=True)
 
 
+def scorebug() -> None:
+    import scorebug as SB
+
+    m = game_meta()
+    mp4 = OUT / "game.mp4"
+    if not Q.download(m["video_id"], Q.policy_key(), mp4):
+        raise SystemExit("download failed")
+    cap = cv2.VideoCapture(str(mp4))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    nf = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    cap.release()
+    t0 = time.time()
+    rows = SB.read_series(str(mp4), 0, nf, m["home"], m["away"])
+    ch = SB.score_changes(rows)
+    (OUT / "scorebug.json").write_text(json.dumps({"fps": fps, "rows": rows, "changes": ch}))
+    print(f"[fg] scorebug reads={len(rows)} changes={[(round(c['t_change'], 1), c['team'], c['score']) for c in ch]} "
+          f"in {time.time() - t0:.0f}s", flush=True)
+
+
 def summary() -> None:
     m = game_meta()
     side = {m["home_id"]: "HOME", m["away_id"]: "AWAY"}
@@ -103,6 +124,17 @@ def summary() -> None:
     ev = pd.DataFrame([e for c in chunks for e in c["events"]])
     det = {"HOME": {"goals": 0, "sog": 0}, "AWAY": {"goals": 0, "sog": 0}}
     goals = []
+    sb_line = "scorebug: not available"
+    sb_path = OUT / "scorebug.json"
+    if sb_path.exists():
+        import scorebug as SB
+
+        sb = json.loads(sb_path.read_text())
+        n0 = int((ev["event"] == "GOAL").sum()) if len(ev) else 0
+        ev, _added = SB.reconcile_goals(ev, sb["changes"], sb["rows"], float(sb["fps"]))
+        n1 = int((ev["event"] == "GOAL").sum()) if len(ev) else 0
+        sb_line = (f"scorebug: {len(sb['rows'])} reads, score changes "
+                   f"{[(round(c['t_change'], 1), c['team'], c['score']) for c in sb['changes']]} · GOAL rows {n0} → {n1}")
     if len(ev):
         ev = ev.sort_values("frame")
         for r in ev.itertuples():
@@ -122,7 +154,7 @@ def summary() -> None:
           "| | NHL goals | detected goals | NHL SOG | detected SOG |", "|---|---|---|---|---|"]
     for tm, ab in (("HOME", m["home"]), ("AWAY", m["away"])):
         md.append(f"| {tm} {ab} | {nhl[tm]['goals']} | {det[tm]['goals']} | {nhl[tm]['sog']} | {det[tm]['sog']} |")
-    md += ["", f"detected goals (video t, team): {goals}", "",
+    md += ["", sb_line, "", f"detected goals (video t, team): {goals}", "",
            f"events total: {len(ev)} · by type: {ev['event'].value_counts().to_dict() if len(ev) else {}}"]
     text = "\n".join(md)
     print(text)
@@ -138,5 +170,7 @@ def summary() -> None:
 if __name__ == "__main__":
     if sys.argv[1:] == ["summary"]:
         summary()
+    elif sys.argv[1:] == ["scorebug"]:
+        scorebug()
     else:
         shard(int(os.environ.get("FG_CHUNK_IDX", "0")))
