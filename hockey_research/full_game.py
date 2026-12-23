@@ -136,6 +136,23 @@ def nhl_shots_in_video(m: dict, rows: list[dict], side: dict) -> list[tuple[floa
     return out
 
 
+def dedupe_goals(ev: pd.DataFrame, window_s: float = 8.0) -> pd.DataFrame:
+    """One goal per team per stoppage: a same-team GOAL within window_s of the previous one is the same goal
+    seen from both sides of a chunk boundary (condensed NYI@PIT: chunk 1 t=27.8, chunk 2 t=30.4)."""
+    if not len(ev) or "event" not in ev.columns:
+        return ev
+    ev = ev.sort_values("t").reset_index(drop=True)
+    last: dict = {}
+    drop = []
+    for i, r in ev[ev["event"] == "GOAL"].iterrows():
+        tm = r.get("team")
+        if tm in last and float(r["t"]) - last[tm] <= window_s:
+            drop.append(i)
+        else:
+            last[tm] = float(r["t"])
+    return ev.drop(index=drop).reset_index(drop=True)
+
+
 def summary() -> None:
     m = game_meta()
     side = {m["home_id"]: "HOME", m["away_id"]: "AWAY"}
@@ -148,7 +165,7 @@ def summary() -> None:
             if typ == "goal":
                 nhl[tm]["goals"] += 1
     chunks = [json.loads(f.read_text()) for f in sorted(OUT.glob("chunk_*.json"))]
-    ev = pd.DataFrame([e for c in chunks for e in c["events"]])
+    ev = dedupe_goals(pd.DataFrame([e for c in chunks for e in c["events"]]))
     det = {"HOME": {"goals": 0, "sog": 0}, "AWAY": {"goals": 0, "sog": 0}}
     goals = []
     sb_line = "scorebug: not available"

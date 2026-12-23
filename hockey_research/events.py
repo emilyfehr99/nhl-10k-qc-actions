@@ -115,6 +115,77 @@ def _puck_went_wide_after(xs, ys, ts, obs, i: int, gx: float, horizon_s: float =
     return False
 
 
+MAX_PUCK_FPS = 150.0  # ~100 mph slapshot ceiling
+
+
+def _raw_observed(pucks: pd.DataFrame, min_score: float = 0.12):
+    """Detected puck samples before track cleaning: (x, y, t) sorted by t."""
+    if pucks is None or not len(pucks) or not {"x_ft", "y_ft", "t"} <= set(pucks.columns):
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    p = pucks
+    if "observed" in p.columns:
+        p = p[p["observed"].astype(str).str.lower() == "true"]
+    if "score" in p.columns:
+        p = p[pd.to_numeric(p["score"], errors="coerce").fillna(1.0) >= min_score]
+    p = p.dropna(subset=["x_ft", "y_ft", "t"]).sort_values("t")
+    return p["x_ft"].to_numpy(float), p["y_ft"].to_numpy(float), p["t"].to_numpy(float)
+
+
+def _puck_seen_in_net(raw, t_i: float, gx: float, before_s: float = 1.0, after_s: float = 0.6) -> bool:
+    """A goal is the puck *in the net*: an observed (detected, not belief-filled) puck behind the goal line
+    between the posts near the crossing, physically reachable from the previous observed puck.
+
+    Uses the raw detections, not the cleaned track: the cleaner's teleport gate measures against belief-filled
+    samples and drops real in-net detections (OTT@FLA 6382636383112: 55 ft/s from the last detection, 450 ft/s
+    from the belief point). NYI@PIT condensed game: 4/5 false goals crossed on belief samples or wide of the
+    posts; the 5th "entered" via a 159 ft/s jump (edit/teleport). Depth runs to 100 ft: elevated pucks in the
+    net and near-net calibration error map 8-10 ft past the line on real goals (ANA@SEA 6382536413112, NJD@TBL)."""
+    xs, ys, ts = raw
+    end = 1.0 if gx > 0 else -1.0
+    def _exits_side(j0: int) -> bool:
+        # Net side walls: a puck in the net cannot leave sideways behind the goal line. Sliding past the
+        # post at |x|>=89 means it was behind the net (NYI@PIT condensed t=486.4: y -2.8 -> +13 at x 93-96).
+        for k in range(j0, len(xs)):
+            if ts[k] - ts[j0] > 0.8:
+                return False
+            if xs[k] * end < 84.0:
+                return False
+            if xs[k] * end >= 89.0 and abs(ys[k]) > 6.0:
+                # Brief off-mouth detections that snap back are glitches (NJD@TBL 6382635914112: y -11 for
+                # 0.06 s, back at y -1 by +0.5 s).
+                for m in range(k + 1, len(xs)):
+                    if ts[m] - ts[k] > 0.8:
+                        break
+                    if 86.0 <= xs[m] * end <= 100.0 and abs(ys[m]) <= 4.5:
+                        return False
+                return True
+        return False
+
+    prev = None
+    prev_in = False
+    run_ok = False
+    for j in range(len(xs)):
+        if ts[j] - t_i > after_s:
+            break
+        ax, ay = xs[j] * end, abs(ys[j])
+        # Hysteresis: enter on the tight mouth box, stay in on a looser one so jitter at the edge
+        # does not start a fresh run (NYI@PIT condensed t=373.7: teleport in, 4.59 ft wobble, "re-entry").
+        in_box = (84.0 <= ax <= 100.0 and ay <= 6.0) if prev_in else (86.0 <= ax <= 100.0 and ay <= 4.5)
+        if in_box and not prev_in:
+            # Reachability is judged on entry; later in-box samples inherit it (a teleport into the net
+            # must not be laundered by the next in-net detection).
+            if prev is None:
+                run_ok = True
+            else:
+                dt = max(ts[j] - ts[prev], 1e-3)
+                run_ok = math.hypot(xs[j] - xs[prev], ys[j] - ys[prev]) / dt <= MAX_PUCK_FPS
+            run_ok = run_ok and not _exits_side(j)
+        if in_box and run_ok and t_i - ts[j] <= before_s:
+            return True
+        prev, prev_in = j, in_box
+    return False
+
+
 def _infer_attack_nets_from_skater_depth(players: pd.DataFrame) -> dict[str, float]:
     """Fallback attack map: last-man vote per end = defending team at that end."""
     sk = players[players["role_cid"] == 4].dropna(subset=["foot_x_ft"])
@@ -804,6 +875,7 @@ def detect_events(
     if not len(pucks):
         return pd.DataFrame(events)
 
+    raw_obs = _raw_observed(pucks, min_score=0.12)
     pk = _clean_puck_track(pucks, min_score=0.12, players=players)
     if len(pk) < 3:
         return pd.DataFrame(events)
@@ -1360,7 +1432,9 @@ def detect_events(
                     and abs(y1) <= 4.3
                 )
                 direct_entry = direct_entry or snap_entry
-                if (shot_ok or direct_entry) and _puck_went_wide_after(xs, ys, ts, obs, i, gx_s):
+                if (shot_ok or direct_entry) and (
+                    _puck_went_wide_after(xs, ys, ts, obs, i, gx_s) or not _puck_seen_in_net(raw_obs, t1, gx_s)
+                ):
                     shot_ok = direct_entry = False
                 if shot_ok or direct_entry:
                     att_team_for_gx = next((tm for tm, agx in attack_gx.items() if agx == gx_s), None)
@@ -1440,7 +1514,7 @@ def detect_events(
                     and abs(y1) <= 14.0
                     and ((gx_s < 0 and x1 < 0) or (gx_s > 0 and x1 > 0))
                 )
-                if deep_att and post_net and best_score < 1e8:
+                if deep_att and post_net and best_score < 1e8 and _puck_seen_in_net(raw_obs, t1, gx_s, before_s=1.0, after_s=0.8):
                     # Release = last tracked puck before blackout (physics), not shooter feet.
                     # Shooter feet only attribute who scored; using them as release collapsed
                     # slot/point shots to fake 8ft crease @ hardcoded 55mph (CHI@FLA GT).
