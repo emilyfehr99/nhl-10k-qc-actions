@@ -273,9 +273,19 @@ def train(args) -> None:
     from ultralytics import YOLO
 
     m = YOLO(args.weights)
-    m.train(data=str(Path(args.data) / "data.yaml"), epochs=args.epochs, imgsz=640, batch=args.batch, device="cpu",
-            workers=2, patience=args.patience, lr0=0.002, warmup_epochs=1, project=args.project, name="ft",
+    proj = Path(args.project).resolve()  # relative projects get rehomed under ultralytics' runs_dir
+    m.train(data=str((Path(args.data) / "data.yaml").resolve()), epochs=args.epochs, imgsz=640, batch=args.batch,
+            device="cpu", workers=2, patience=args.patience, lr0=0.002, warmup_epochs=1, project=str(proj), name="ft",
             exist_ok=True, plots=False, verbose=False, flipud=0.0, fliplr=0.5, mosaic=0.5)
+    dst = proj / "ft" / "weights" / "best.pt"
+    best = Path(getattr(m.trainer, "best", "") or "")
+    if best.exists() and best.resolve() != dst.resolve():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(best, dst)
+        for f in ("results.csv",):
+            if (best.parent.parent / f).exists():
+                shutil.copy2(best.parent.parent / f, proj / "ft" / f)
+    print(f"[selftrain] best weights -> {dst} (exists={dst.exists()})", flush=True)
 
 
 def _seg_map50(weights: str, yaml_p: Path) -> float | None:
