@@ -109,6 +109,33 @@ def scorebug() -> None:
           f"in {time.time() - t0:.0f}s", flush=True)
 
 
+def nhl_shots_in_video(m: dict, rows: list[dict], side: dict) -> list[tuple[float, str]]:
+    """NHL SOG/goals that the condensed video actually shows: match period + clock to scorebug reads."""
+    seg, per, last = [], 1, None
+    for r in rows:
+        c = r.get("clock")
+        if c is not None:
+            if last is not None and c > last + 300:
+                per += 1
+            last = c
+        seg.append(per)
+    out = []
+    for p in m["plays"]:
+        if p.get("typeDescKey") not in ("shot-on-goal", "goal"):
+            continue
+        tm = side.get((p.get("details") or {}).get("eventOwnerTeamId"))
+        pn = (p.get("periodDescriptor") or {}).get("number")
+        if not tm or not pn or pn > 3:
+            continue
+        mm, ss = map(int, str(p.get("timeInPeriod", "0:0")).split(":"))
+        rem = 1200 - (mm * 60 + ss)
+        cand = [(abs(r["clock"] - rem), r["t"]) for r, sg in zip(rows, seg)
+                if sg == pn and r.get("clock") is not None and abs(r["clock"] - rem) <= 1.0]
+        if cand:
+            out.append((min(cand)[1], tm))
+    return out
+
+
 def summary() -> None:
     m = game_meta()
     side = {m["home_id"]: "HOME", m["away_id"]: "AWAY"}
@@ -146,6 +173,21 @@ def summary() -> None:
                 goals.append((round(float(r.t), 1), tm))
             if r.event == "SHOT_ATTEMPT" and "outcome=SOG" in str(getattr(r, "meta", "")):
                 det[tm]["sog"] += 1
+    vis_line = ""
+    if sb_path.exists():
+        vis = nhl_shots_in_video(m, sb["rows"], side)
+        hit = {"HOME": 0, "AWAY": 0}
+        tot = {"HOME": 0, "AWAY": 0}
+        shot_ev = ev[ev["event"].isin(["SHOT_ATTEMPT", "GOAL", "ONE_TIMER", "REBOUND_SHOT"])] if len(ev) else ev
+        for t, tm in vis:
+            tot[tm] += 1
+            if len(shot_ev) and ((shot_ev["team"] == tm) & ((shot_ev["t"] - t).abs() <= 3.0)).any():
+                hit[tm] += 1
+        vis_line = (f"NHL SOG visible in the video (play-by-play mapped via scorebug clock): "
+                    f"{m['home']} {tot['HOME']} ({hit['HOME']} detected ±3s) · {m['away']} {tot['AWAY']} "
+                    f"({hit['AWAY']} detected ±3s) — the condensed game omits the rest")
+        nhl["HOME"]["sog_visible"], nhl["AWAY"]["sog_visible"] = tot["HOME"], tot["AWAY"]
+        det["HOME"]["sog_visible_hit"], det["AWAY"]["sog_visible_hit"] = hit["HOME"], hit["AWAY"]
     el = [c["elapsed_s"] for c in chunks]
     video_s = chunks[0]["video_s"] if chunks else 0
     md = [f"## Full game {GAME_ID}: {m['away']} @ {m['home']} (condensed game, {video_s/60:.1f} min of live play)", "",
@@ -154,7 +196,7 @@ def summary() -> None:
           "| | NHL goals | detected goals | NHL SOG | detected SOG |", "|---|---|---|---|---|"]
     for tm, ab in (("HOME", m["home"]), ("AWAY", m["away"])):
         md.append(f"| {tm} {ab} | {nhl[tm]['goals']} | {det[tm]['goals']} | {nhl[tm]['sog']} | {det[tm]['sog']} |")
-    md += ["", sb_line, "", f"detected goals (video t, team): {goals}", "",
+    md += ["", sb_line, "", vis_line, "", f"detected goals (video t, team): {goals}", "",
            f"events total: {len(ev)} · by type: {ev['event'].value_counts().to_dict() if len(ev) else {}}"]
     text = "\n".join(md)
     print(text)
