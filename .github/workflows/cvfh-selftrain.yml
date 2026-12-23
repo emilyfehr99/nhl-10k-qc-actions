@@ -1,0 +1,121 @@
+name: CVFH self-train (rink segmentation)
+on:
+  workflow_run:
+    workflows: ["Full game (condensed, sharded)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: "Full-game run id whose chunk caches (homographies) supply labels (default: latest)"
+        required: false
+        default: ""
+      epochs:
+        description: "Fine-tune epochs"
+        required: false
+        default: "30"
+
+concurrency:
+  group: cvfh-selftrain
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  selftrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cpu-torch-py311-v1
+      - name: Install deps (CPU torch)
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests
+      - name: Fetch weights
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download weights-v2 -R emilyfehr99/nhl-10k-qc-actions -p '*.zip' -D /tmp/wrel
+          unzip -qo "$(ls /tmp/wrel/*.zip | head -1)" -d /tmp/nhl_unz
+          if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then cp -a /tmp/nhl_unz/nhl_weights_bundle/. .; else cp -a /tmp/nhl_unz/. .; fi
+          git checkout -- hockey_research || true
+          gh release download cvfh-ft -R emilyfehr99/nhl-10k-qc-actions -p cvfh_segmentation.pt -D yolo_ultralytics --clobber && echo 'CVFH: self-trained (cvfh-ft)' || echo 'CVFH: base weights'
+      - name: Download chunk caches
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN="${{ inputs.source_run }}"
+          if [ -z "$RUN" ]; then RUN="${{ github.event.workflow_run.id }}"; fi
+          if [ -z "$RUN" ]; then RUN=$(gh run list -R "$GITHUB_REPOSITORY" --workflow full-game.yml -s completed -L 1 --json databaseId -q '.[0].databaseId'); fi
+          echo "source run $RUN"
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -p 'fg-chunk-*' -D fg || true
+          n=$(find fg -name homographies.npz 2>/dev/null | wc -l)
+          echo "chunks with homographies: $n"
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+      - name: Build dataset (projected rink labels + replay)
+        if: steps.src.outputs.n != '0'
+        env:
+          HOCKEY_ROOT: ${{ github.workspace }}
+          FG_OUT: ${{ github.workspace }}/fgvid
+        run: |
+          set -euo pipefail
+          GID=$(python -c "import json,glob;print(json.load(open(sorted(glob.glob('fg/*/chunk_*.json'))[0])).get('game_id', 2025020013))")
+          FG_GAME_ID=$GID python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "hockey_research")
+          import full_game as FG, qc_few_clips as Q
+          m = FG.game_meta()
+          out = Path(os.environ["FG_OUT"]) / "game.mp4"
+          assert Q.download(m["video_id"], Q.policy_key(), out), "video download failed"
+          PY
+          python -u hockey_research/cvfh_selftrain.py build \
+            --caches $(find fg -type d -name 'cache_*') \
+            --video fgvid/game.mp4 --weights yolo_ultralytics/cvfh_segmentation.pt --out ds
+      - name: Fine-tune
+        if: steps.src.outputs.n != '0'
+        run: |
+          python -u hockey_research/cvfh_selftrain.py train --data ds --weights yolo_ultralytics/cvfh_segmentation.pt \
+            --project runs --epochs "${{ inputs.epochs || '30' }}"
+      - name: Gate
+        if: steps.src.outputs.n != '0'
+        run: |
+          python -u hockey_research/cvfh_selftrain.py gate --data ds --base yolo_ultralytics/cvfh_segmentation.pt \
+            --new runs/ft/weights/best.pt --out gate.json
+      - name: Publish (only if gate passed)
+        if: steps.src.outputs.n != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$(python -c "import json;print(json.load(open('gate.json'))['publish'])")" != "True" ]; then
+            echo "gate not passed; keeping current CVFH weights"; exit 0
+          fi
+          mkdir -p pub && cp runs/ft/weights/best.pt pub/cvfh_segmentation.pt && cp gate.json ds/build.json pub/
+          gh release view cvfh-ft -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create cvfh-ft -R "$GITHUB_REPOSITORY" --title "CVFH self-trained" \
+              --notes "Rink segmentation fine-tuned on projected-rink labels from BA-calibrated broadcast frames (cvfh-selftrain.yml)."
+          gh release upload cvfh-ft -R "$GITHUB_REPOSITORY" pub/cvfh_segmentation.pt pub/gate.json pub/build.json --clobber
+          echo "published cvfh-ft from source run ${{ steps.src.outputs.run }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cvfh-selftrain
+          path: |
+            gate.json
+            ds/build.json
+            runs/ft/results.csv
+            runs/ft/weights/best.pt
+          retention-days: 14

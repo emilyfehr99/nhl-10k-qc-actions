@@ -81,9 +81,17 @@ def shard(idx: int) -> None:
         ev = pd.DataFrame()
     if len(ev) and "frame" in ev.columns:
         ev = ev[(ev["frame"] >= c0) & (ev["frame"] < c1)]
+    meta_p = cdir / "meta.json"
+    calib = calib_stats(json.loads(meta_p.read_text()), c0, c1) if meta_p.exists() else None
+    n_pk = 0
+    try:
+        n_pk = len(pd.read_csv(cdir / "pucks.csv")) if (cdir / "pucks.csv").exists() else 0
+    except pd.errors.EmptyDataError:
+        pass
     rec = {
-        "chunk": idx, "rc": rc, "timed_out": timed_out, "elapsed_s": round(time.time() - t0, 1),
+        "chunk": idx, "game_id": GAME_ID, "rc": rc, "timed_out": timed_out, "elapsed_s": round(time.time() - t0, 1),
         "fps": fps, "frames": [s, e], "core": [c0, c1], "video_s": round(nf / fps, 1),
+        "calib": calib, "puck_rows": n_pk,
         "events": json.loads(ev.to_json(orient="records")) if len(ev) else [],
     }
     (OUT / f"chunk_{idx}.json").write_text(json.dumps(rec, default=str))
@@ -134,6 +142,46 @@ def nhl_shots_in_video(m: dict, rows: list[dict], side: dict) -> list[tuple[floa
         if cand:
             out.append((min(cand)[1], tm))
     return out
+
+
+CALIB_MIN_PCT = float(os.environ.get("FG_CALIB_MIN_PCT", "50"))
+
+
+def calib_stats(meta: dict, c0: int, c1: int) -> dict:
+    """Calibrated-frame share over a chunk's core frames, from render meta.json h_method provenance.
+    Uncalibrated frames have no rink coordinates, so their puck detections are dropped."""
+    hm = {int(k): v for k, v in (meta.get("h_method") or {}).items() if c0 <= int(k) < c1}
+    n = len(hm)
+    cal = sum(1 for v in hm.values() if v != "none")
+    methods: dict = {}
+    for v in hm.values():
+        methods[v] = methods.get(v, 0) + 1
+    return {"frames": n, "calibrated": cal, "pct": round(100.0 * cal / n, 1) if n else 0.0, "methods": methods}
+
+
+def calib_section(chunks: list[dict], n_chunks: int, min_pct: float = CALIB_MIN_PCT) -> tuple[list[str], list[int]]:
+    """Per-chunk calibration table; flags chunks below min_pct or missing (failed runner)."""
+    by = {c["chunk"]: c for c in chunks}
+    low: list[int] = []
+    tot_f = tot_c = 0
+    rows = ["| chunk | calibrated % | frames | puck rows | methods |", "|---|---|---|---|---|"]
+    for i in range(n_chunks):
+        c = by.get(i)
+        cb = (c or {}).get("calib")
+        if not cb:
+            low.append(i)
+            rows.append(f"| {i} | **missing** | | | |")
+            continue
+        tot_f += cb["frames"]
+        tot_c += cb["calibrated"]
+        flag = cb["pct"] < min_pct
+        if flag:
+            low.append(i)
+        pct = f"**{cb['pct']:.0f}**" if flag else f"{cb['pct']:.0f}"
+        rows.append(f"| {i} | {pct} | {cb['frames']} | {c.get('puck_rows', '')} | {cb['methods']} |")
+    overall = 100.0 * tot_c / tot_f if tot_f else 0.0
+    head = [f"rink calibration: {overall:.0f}% of frames · chunks below {min_pct:.0f}% or missing: {low or 'none'}"]
+    return head + ["", "<details><summary>per-chunk calibration</summary>", ""] + rows + ["", "</details>"], low
 
 
 def dedupe_goals(ev: pd.DataFrame, window_s: float = 8.0) -> pd.DataFrame:
@@ -213,12 +261,14 @@ def summary() -> None:
           "| | NHL goals | detected goals | NHL SOG | detected SOG |", "|---|---|---|---|---|"]
     for tm, ab in (("HOME", m["home"]), ("AWAY", m["away"])):
         md.append(f"| {tm} {ab} | {nhl[tm]['goals']} | {det[tm]['goals']} | {nhl[tm]['sog']} | {det[tm]['sog']} |")
+    cal_lines, cal_low = calib_section(chunks, N_CHUNKS)
     md += ["", sb_line, "", vis_line, "", f"detected goals (video t, team): {goals}", "",
-           f"events total: {len(ev)} · by type: {ev['event'].value_counts().to_dict() if len(ev) else {}}"]
+           f"events total: {len(ev)} · by type: {ev['event'].value_counts().to_dict() if len(ev) else {}}", ""] + cal_lines
     text = "\n".join(md)
     print(text)
     (OUT / "full_game_report.json").write_text(json.dumps(
-        {"game_id": GAME_ID, "nhl": nhl, "detected": det, "goals": goals, "chunk_elapsed_s": el, "n_events": len(ev)}, indent=2))
+        {"game_id": GAME_ID, "nhl": nhl, "detected": det, "goals": goals, "chunk_elapsed_s": el, "n_events": len(ev),
+         "calib": {c["chunk"]: c.get("calib") for c in chunks}, "calib_low_chunks": cal_low}, indent=2))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write(text + "\n")

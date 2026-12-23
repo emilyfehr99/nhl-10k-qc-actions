@@ -283,6 +283,38 @@ def _of_chain_H(
     return H if RINK.validate_homography(H, frame_hw) else None
 
 
+FLOW_FILL_MAX_STEPS = 150  # ~5 s at stride 2 / 60 fps; LK drift past this outruns validate_homography
+
+
+def _flow_fill_shot(H_map, h_method, res_map, f_indices, sa, sb, grays, boxes_per_k, frame_hw,
+                    max_steps: int = FLOW_FILL_MAX_STEPS, propagate=None) -> int:
+    """Fill uncalibrated frames of shot [sa, sb) by stepping optical flow forward then backward from the
+    nearest calibrated frame. Returns frames filled. A broken step stops that chain until the next anchor."""
+    step_fn = propagate or (lambda H, ka, kb: _of_chain_H(H, grays, ka, kb, boxes_per_k, frame_hw))
+    n = 0
+    for order in (list(range(sa, sb)), list(range(sb - 1, sa - 1, -1))):
+        dist = None  # steps since a real (non-flow) calibrated frame
+        prev = None
+        for k in order:
+            f = f_indices[k]
+            if H_map.get(f) is not None:
+                dist = 0 if h_method.get(f) != "seed_flow" else None
+            elif dist is not None and dist < max_steps and prev is not None:
+                H_new = step_fn(H_map[f_indices[prev]], prev, k)
+                if H_new is None:
+                    dist = None
+                else:
+                    H_map[f] = H_new
+                    h_method[f] = "seed_flow"
+                    res_map[f] = 2.3
+                    dist += 1
+                    n += 1
+            else:
+                dist = None
+            prev = k
+    return n
+
+
 def _cluster_puck_dets(dets: list[tuple], radius_px: float = 22.0) -> list[tuple]:
     """NMS-style multi-model clustering: merge dets within radius_px, keep max score + consensus count."""
     if not dets:
@@ -1212,7 +1244,7 @@ def main() -> None:
                 fidx = f_indices[sa + i]
                 H_i2f_map[fidx] = H_ba[i] if RINK.validate_homography(H_ba[i], (fh, fw)) else None
                 if H_i2f_map[fidx] is not None:
-                    h_method[fidx] = "ba_ptz"
+                    h_method[fidx] = "ba_ptz" if meta.get("ok") else "rough_seed"
                 res_map[fidx] = float(res_ba[i]) if (res_ba[i] is not None and np.isfinite(res_ba[i])) else None
 
             # Fill any isolated invalid frames inside a calibrated shot by interpolating neighboring valid Hs
@@ -1323,6 +1355,13 @@ def main() -> None:
                         with_feats=n_feat, solves=n_solve, res_rejected=n_res_rej,
                         val_rejected=n_val_rej, accepted=n_fb,
                     )
+
+            # Seed-and-flow: any calibrated frame in the shot anchors the rest via chained optical flow
+            # (pure camera rotation between adjacent frames), instead of the shot staying uncalibrated
+            # because one frame lacked rink features.
+            n_flow = _flow_fill_shot(H_i2f_map, h_method, res_map, f_indices, sa, sb, grays, p_boxes_per_k, (fh, fw))
+            if n_flow:
+                print(f"SHOT {s_idx} SEED-FLOW FILL: {n_flow} frames")
 
         # Bridge short strobe-flash shots (<8 frames) that sit between two calibrated shots
         for s_idx, (sa, sb) in enumerate(shots):
@@ -1473,7 +1512,14 @@ def main() -> None:
             pk_df = EV.sanitize_puck_tracks(pk_df, pl_df)
         pk_df.to_csv(cache / "pucks.csv", index=False)
         np.savez(cache / "homographies.npz", **{f"H_{f}": H for f, H in H_i2f_map.items() if H is not None})
-        (cache / "meta.json").write_text(json.dumps({"shots": shots, "res_map": {str(k): v for k, v in res_map.items()}}))
+        n_cal = sum(1 for f in f_indices if H_i2f_map.get(f) is not None)
+        print(f"CALIB_STATS frames={len(f_indices)} calibrated={n_cal} pct={100.0 * n_cal / max(len(f_indices), 1):.1f} "
+              f"methods={dict(Counter(h_method.get(f, 'none') for f in f_indices))}", flush=True)
+        (cache / "meta.json").write_text(json.dumps({
+            "shots": shots, "res_map": {str(k): v for k, v in res_map.items()},
+            "h_method": {str(f): h_method.get(f, "none") for f in f_indices},
+            "calib": {"frames": len(f_indices), "calibrated": n_cal},
+        }))
 
     # Ensure timestamp column on pucks
     if "t" not in pk_df.columns:

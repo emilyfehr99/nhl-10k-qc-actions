@@ -997,7 +997,9 @@ def solve_shot_ptz_bundle_adjustment(
                 H_rough[t] = H_rough[t + 1] @ np.vstack([A, [0.0, 0.0, 1.0]])
 
     if any(H is None for H in H_rough):
-        return H_rough, [float("nan")] * T, {"ok": False}
+        n_seed = sum(1 for H in H_rough if H is not None)
+        return H_rough, [float("nan")] * T, {"ok": False, "reason": "no_seed" if n_seed == 0 else "partial_seed",
+                                             "seeded": n_seed, "frames": T}
 
     def _collect_observations(H_ref_list: list[np.ndarray], tol_line: float, tol_circ: float, tol_board: float):
         raw_ctrs = np.array([image_to_feet(H, np.array([[cx_img, cy_img]]))[0] for H in H_ref_list])

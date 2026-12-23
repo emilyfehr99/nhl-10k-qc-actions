@@ -64,6 +64,8 @@ jobs:
           fi
           # Prefer repo hockey_research over zip copy
           git checkout -- hockey_research || true
+          # Self-trained CVFH (cvfh-selftrain.yml) overrides the bundle when it passed its gate
+          gh release download cvfh-ft -R emilyfehr99/nhl-10k-qc-actions -p cvfh_segmentation.pt -D yolo_ultralytics --clobber && echo 'CVFH: self-trained (cvfh-ft)' || echo 'CVFH: base weights'
           test -f yolo_ultralytics/HockeyAI_model_weight.pt
           test -f yolo_ultralytics/cvfh_segmentation.pt
           test -f yolo_ultralytics/puck_det_v1.pt

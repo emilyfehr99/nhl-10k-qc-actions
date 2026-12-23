@@ -45,7 +45,29 @@ SHARD_TOTAL = max(1, int(os.environ.get("QC_SHARD_TOTAL", "1")))
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
 
-def get_json(url: str, headers: dict | None = None, timeout: int = 20) -> dict:
+NET_RETRIES = int(os.environ.get("NET_RETRIES", "5"))
+
+
+def with_retry(fn, *a, retries: int | None = None, base_s: float = 2.0, **kw):
+    """Retry transient network failures (timeouts, resets, 5xx) with exponential backoff.
+
+    Full-game run 51209489529 lost chunk 8 to one NHL API read timeout."""
+    import urllib.error
+
+    n = NET_RETRIES if retries is None else retries
+    for i in range(n):
+        try:
+            return fn(*a, **kw)
+        except urllib.error.HTTPError as e:
+            if (e.code < 500 and e.code != 429) or i == n - 1:
+                raise
+        except (TimeoutError, ConnectionError, urllib.error.URLError, OSError):
+            if i == n - 1:
+                raise
+        time.sleep(base_s * (2 ** i))
+
+
+def _get_json_once(url: str, headers: dict | None, timeout: int) -> dict:
     h = dict(UA)
     if headers:
         h.update(headers)
@@ -54,14 +76,16 @@ def get_json(url: str, headers: dict | None = None, timeout: int = 20) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def get_json(url: str, headers: dict | None = None, timeout: int = 20) -> dict:
+    return with_retry(_get_json_once, url, headers, timeout)
+
+
+def _fetch_text(url: str, timeout: int = 20) -> str:
+    return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout).read().decode("utf-8", "ignore")
+
+
 def policy_key() -> str:
-    js = urllib.request.urlopen(
-        urllib.request.Request(
-            "https://players.brightcove.net/6415718365001/EXtG1xJ7H_default/index.min.js",
-            headers=UA,
-        ),
-        timeout=20,
-    ).read().decode("utf-8", "ignore")
+    js = with_retry(_fetch_text, "https://players.brightcove.net/6415718365001/EXtG1xJ7H_default/index.min.js")
     m = re.search(r'policyKey:"([^"]+)"', js)
     assert m, "no policyKey"
     return m.group(1)
@@ -86,9 +110,13 @@ def download(clip_id: int, pk: str, dst: Path) -> bool:
     url = resolve_mp4(clip_id, pk)
     if not url:
         return False
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as f:
-        shutil.copyfileobj(r, f)
+
+    def _dl():
+        req = urllib.request.Request(url, headers=UA)
+        with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as f:
+            shutil.copyfileobj(r, f)
+
+    with_retry(_dl)
     return dst.exists() and dst.stat().st_size > 50_000
 
 

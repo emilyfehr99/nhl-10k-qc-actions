@@ -36,6 +36,8 @@ jobs:
           unzip -qo "$(ls /tmp/wrel/*.zip | head -1)" -d /tmp/nhl_unz
           if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then cp -a /tmp/nhl_unz/nhl_weights_bundle/. .; else cp -a /tmp/nhl_unz/. .; fi
           git checkout -- hockey_research || true
+          # Self-trained CVFH (cvfh-selftrain.yml) overrides the bundle when it passed its gate
+          gh release download cvfh-ft -R emilyfehr99/nhl-10k-qc-actions -p cvfh_segmentation.pt -D yolo_ultralytics --clobber && echo 'CVFH: self-trained (cvfh-ft)' || echo 'CVFH: base weights'
       - name: Run ablation
         env:
           HOCKEY_ROOT: ${{ github.workspace }}
