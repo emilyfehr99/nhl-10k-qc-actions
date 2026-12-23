@@ -52,6 +52,14 @@ def test_brief_off_mouth_glitch_kept():
     assert EV._puck_seen_in_net(raw, 41.67, 89.0)
 
 
+def test_puck_lifted_into_net_roof_kept():
+    # OTT@FLA 6382633134112: in at (-89, -2.3); elevated in the net it projects deeper and toward -y
+    # (camera on the +y side): (-91.3, -6.7) -> (-94, -10.8). Height, not a sideways exit.
+    raw = _raw([(13.85, -86.3, -23.75), (14.25, -89.09, -2.3), (14.51, -88.54, -1.75), (14.81, -89.23, -3.54),
+                (14.85, -91.28, -6.68), (15.02, -92.92, -9.19), (15.12, -94.07, -10.76), (15.35, -94.14, -10.35)])
+    assert EV._puck_seen_in_net(raw, 14.25, -89.0)
+
+
 def test_no_observed_puck_in_net_rejected():
     raw = _raw([(10.0, -80.0, 0.0), (10.5, -84.0, 1.0)])
     assert not EV._puck_seen_in_net(raw, 10.6, -89.0)

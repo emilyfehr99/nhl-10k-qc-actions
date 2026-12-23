@@ -150,7 +150,12 @@ def _puck_seen_in_net(raw, t_i: float, gx: float, before_s: float = 1.0, after_s
                 return False
             if xs[k] * end < 84.0:
                 return False
-            if xs[k] * end >= 89.0 and abs(ys[k]) > 6.0:
+            # Height looks like a sideways move: the broadcast camera sits high on the +y side near centre ice,
+            # so a puck lifted into the net projects along the camera ray (deeper and toward -y). OTT@FLA
+            # 6382633134112: in at (-89, -2), roof of the net reads (-94, -10); camera BA (-2, +92, 24.7 ft).
+            dy, dx_out = ys[k] - ys[j0], xs[k] * end - xs[j0] * end
+            elevated = dy < 0 and dx_out >= 0.4 * abs(dy)
+            if xs[k] * end >= 89.0 and abs(ys[k]) > 6.0 and not elevated:
                 # Brief off-mouth detections that snap back are glitches (NJD@TBL 6382635914112: y -11 for
                 # 0.06 s, back at y -1 by +0.5 s).
                 for m in range(k + 1, len(xs)):
