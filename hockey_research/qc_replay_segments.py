@@ -97,7 +97,29 @@ def main() -> int:
     args = ap.parse_args()
 
     GV.ensure_api()
-    meta = GV.probe(args.url, args.index, int(args.page), args.q or None)
+    page_i = int(args.page)
+    index_i = int(args.index)
+    try:
+        meta = GV.probe(args.url, index_i, page_i, args.q or None)
+    except Exception as e:
+        # The listing shifts as new games are added — a q-pinned game can
+        # drift to a later page. Scan a few pages for a match before failing.
+        print(f"[qc-replay] probe p{page_i} failed ({type(e).__name__}); scanning pages", flush=True)
+        meta = None
+        for p in range(1, 5):
+            if p == page_i:
+                continue
+            try:
+                body = GV.links(args.url, p, args.q or None)
+                if body.get("links"):
+                    meta = GV.probe(args.url, 0, p, args.q or None)
+                    page_i, index_i = p, 0
+                    print(f"[qc-replay] matched on page {p}", flush=True)
+                    break
+            except Exception:
+                continue
+        if meta is None:
+            raise
     title = str(meta.get("title") or "")
     video_url = str(meta.get("video_source") or "")
     home, away = GV.teams_from_title(title)
@@ -119,8 +141,8 @@ def main() -> int:
         src = work / "source.mp4"
         if not (src.exists() and src.stat().st_size > 50_000):
             print(f"[qc-replay] dl {key} ...", flush=True)
-            params = GV.download_query(args.url, args.index, args.quality,
-                                       w0, w1, int(args.page), args.q or None)
+            params = GV.download_query(args.url, index_i, args.quality,
+                                       w0, w1, page_i, args.q or None)
             GV._download(params, src)
         import cv2
         cap = cv2.VideoCapture(str(src))
