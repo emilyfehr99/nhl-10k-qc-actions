@@ -266,9 +266,6 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str, en
         dfps = (fr.max() - fr.min()) / max(tt.max() - tt.min(), 1e-6)
         if 20.0 <= dfps <= 120.0:
             fps = float(dfps)
-    analytics = EV.compute_clip_analytics(pl, pks, ev, fps=fps, home_team=home, away_team=away)
-    (clip_dir / "analytics.json").write_text(json.dumps(analytics, indent=2))
-    (cdir / "analytics.json").write_text(json.dumps(analytics, indent=2))
     flags = QC.qc_clip(pl, pkr, pks, ev, game_id=None, clip_id=None)
     (clip_dir / "qc_flags.json").write_text(json.dumps(flags, indent=2, default=str))
 
@@ -285,9 +282,13 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str, en
 
                 rows = SB.read_series(str(mp4), 0, int(end) or 10**9, home, away)
                 changes = SB.score_changes(rows)
+                # Clock-frozen windows = goal celebrations/replays. Events the
+                # detector emits inside them are usually replay artifacts.
+                freeze_windows = _clock_freeze_windows(rows)
                 ev_sb, added = SB.reconcile_goals(ev, changes, rows, fps)
                 sb_sum = {
                     "n_rows": len(rows), "n_changes": len(changes),
+                    "freeze_windows": freeze_windows,
                     "changes": [{"t": round(c["t_change"], 1), "team": c["team"],
                                  "score": c["score"]} for c in changes],
                     "n_added": len(added),
@@ -346,7 +347,60 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str, en
         except Exception as e:
             extra["adjudication"] = {"error": str(e)[:200]}
             print(f"[qc] ADJUDICATE_SKIPPED: {e}", flush=True)
+
+    # Analytics reflect the FINAL event set (post scorebug/adjudication) —
+    # computing it earlier left reconciled goals invisible to metrics.
+    analytics = EV.compute_clip_analytics(pl, pks, ev, fps=fps, home_team=home, away_team=away)
+    (clip_dir / "analytics.json").write_text(json.dumps(analytics, indent=2))
+    (cdir / "analytics.json").write_text(json.dumps(analytics, indent=2))
+
+    # Events emitted while the game clock is frozen are almost always replay
+    # or celebration artifacts, not live play.
+    fw = (extra.get("scorebug") or {}).get("freeze_windows") or []
+    if fw and len(ev):
+        stoppage = [
+            r for _, r in ev.iterrows()
+            if str(r.get("event", "")) not in ("GOAL",)
+            and "synth=" not in str(r.get("meta", "") or "")
+            and any(w[0] - 0.5 <= float(r.get("t", -1e9)) <= w[1] + 0.5 for w in fw)
+        ]
+        if stoppage:
+            extra["stoppage_events"] = len(stoppage)
+            flags = flags + [{
+                "game_id": None, "clip_id": None,
+                "check": "event_in_stoppage_window",
+                "value": float(len(stoppage)), "threshold": 0.0,
+                "severity": "warn",
+                "note": f"{len(stoppage)} non-synth events inside clock-frozen "
+                        f"(goal celebration/replay) windows — likely replay artifacts",
+            }]
+            (clip_dir / "qc_flags.json").write_text(json.dumps(flags, indent=2, default=str))
+            print(f"[qc] stoppage: {len(stoppage)} events inside frozen-clock windows", flush=True)
     return ev, analytics, flags, extra
+
+
+def _clock_freeze_windows(rows: list[dict], min_s: float = 3.0) -> list[list[float]]:
+    """[t_start, t_end] spans where the broadcast clock holds constant >=min_s
+    with ticking clock on both sides (goal celebration / replay windows)."""
+    pts = [(float(r["t"]), r.get("clock")) for r in rows if r.get("clock") is not None]
+    pts.sort()
+    if len(pts) < 4:
+        return []
+    out = []
+    i = 0
+    while i < len(pts):
+        c = pts[i][1]
+        j = i
+        while j + 1 < len(pts) and pts[j + 1][1] == c:
+            j += 1
+        if j > i and pts[j][0] - pts[i][0] >= min_s:
+            # require clock actually ticked before and after (not clip edges)
+            before = [p for p in pts[:i] if p[1] != c]
+            after = [p for p in pts[j + 1:] if p[1] != c]
+            if before and after:
+                out.append([round(pts[i][0], 2), round(pts[j][0], 2)])
+        i = j + 1
+    return out
 
 
 def run_render(cmd: list[str], env: dict, log_path: Path, timeout_s: float) -> tuple[int, bool]:
@@ -586,6 +640,7 @@ def main():
             "fallback_kinds": fb_kinds,
             "adjudication": extra.get("adjudication"),
             "scorebug": extra.get("scorebug"),
+            "stoppage_events": extra.get("stoppage_events"),
             "playlog": lines,
             "overlay": str(out_mp4) if out_mp4.exists() else None,
             "analytics_teams": {
