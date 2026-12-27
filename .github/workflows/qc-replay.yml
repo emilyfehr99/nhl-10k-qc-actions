@@ -139,5 +139,6 @@ jobs:
             /tmp/qc_replay/*/adjudication_report.json
             /tmp/qc_replay/*/playlog.json
             /tmp/qc_replay/*/render.log
+            /tmp/qc_replay/*/debug_frames.jpg
           if-no-files-found: warn
           retention-days: 14

@@ -76,6 +76,37 @@ def run_segment(work: Path, src: Path, home: str, away: str, nframes: int,
     return rc, timed_out
 
 
+def _calibrated_frac(work: Path) -> float | None:
+    """Parse 'CALIBRATED: X/Y (Z%)' from render.log → calibrated fraction."""
+    try:
+        for line in (work / "render.log").read_text(errors="replace").splitlines():
+            if "CALIBRATED:" in line:
+                seg = line.split("CALIBRATED:", 1)[1].strip()
+                num = seg.split("(", 1)[0].strip().split("/")
+                if len(num) == 2:
+                    cal, tot = int(num[0]), int(num[1])
+                    return cal / tot if tot else 0.0
+    except Exception:
+        pass
+    return None
+
+
+def _dump_frames(src: Path, work: Path, nframes: int, n: int = 6) -> Path | None:
+    """Tile ~n evenly-spaced frames — visual check for uncalibrated runs."""
+    tile = work / "debug_frames.jpg"
+    if tile.exists():
+        return tile
+    try:
+        step = max(1, int(nframes) // n)
+        cmd = ["ffmpeg", "-y", "-v", "quiet", "-i", str(src),
+               "-vf", f"select='not(mod(n\\,{step}))',scale=640:-1,tile=3x2",
+               "-frames:v", "1", str(tile)]
+        r = subprocess.run(cmd, capture_output=True, timeout=180)
+        return tile if r.returncode == 0 and tile.exists() else None
+    except Exception:
+        return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.environ.get("VIDEO_PULL_URL", GV.SHARE))
@@ -99,6 +130,7 @@ def main() -> int:
     GV.ensure_api()
     page_i = int(args.page)
     index_i = int(args.index)
+    link_title = ""
     try:
         meta = GV.probe(args.url, index_i, page_i, args.q or None)
     except Exception as e:
@@ -111,16 +143,28 @@ def main() -> int:
                 continue
             try:
                 body = GV.links(args.url, p, args.q or None)
-                if body.get("links"):
-                    meta = GV.probe(args.url, 0, p, args.q or None)
-                    page_i, index_i = p, 0
+                items = body.get("links") or []
+                if items:
+                    # probe() does not return the listing title — take it
+                    # from the matched link item like build_plan does
+                    link_title = str(items[min(index_i, len(items) - 1)].get("title") or "")
+                    meta = GV.probe(args.url, min(index_i, len(items) - 1), p, args.q or None)
+                    page_i, index_i = p, min(index_i, len(items) - 1)
                     print(f"[qc-replay] matched on page {p}", flush=True)
                     break
             except Exception:
                 continue
         if meta is None:
             raise
-    title = str(meta.get("title") or "")
+    title = str(meta.get("title") or "") or link_title
+    if not title:
+        # probe() lacks title on some backends — recover it from the listing
+        try:
+            items = (GV.links(args.url, page_i, args.q or None).get("links") or [])
+            if items:
+                title = str(items[min(index_i, len(items) - 1)].get("title") or "")
+        except Exception:
+            pass
     video_url = str(meta.get("video_source") or "")
     home, away = GV.teams_from_title(title)
     duration = float(meta.get("duration") or 0.0)
@@ -155,18 +199,27 @@ def main() -> int:
         print(f"[qc-replay] render {key} frames={nframes} ...", flush=True)
         rc, timed_out = run_segment(work, src, home, away, nframes,
                                     args.stride, args.batch, args.width, args.timeout)
+        cal = _calibrated_frac(work)
+        if cal is not None and cal < 0.02:
+            tile = _dump_frames(src, work, nframes)
+            print(f"[qc-replay] {key} calibrated={cal:.3f} — dumped {tile}", flush=True)
         cdir = QCX.find_cache(work, work / "cache")
         if cdir is None:
             reports.append({"window": key, "status": "timeout" if timed_out else "render_fail",
-                            "n_events": 0, "rc": rc})
+                            "n_events": 0, "rc": rc, "calibrated_frac": cal})
             print(f"[qc-replay] FAIL {key} rc={rc} timeout={timed_out} no_cache", flush=True)
+            continue
+        if cal is not None and cal < 0.02:
+            reports.append({"window": key, "status": "uncalibrated", "n_events": 0,
+                            "calibrated_frac": cal})
+            print(f"[qc-replay] {key} uncalibrated — skipping events", flush=True)
             continue
         try:
             ev, analytics, flags, extra = QCX.build_events_from_cache(
                 cdir, work, home, away, end=nframes)
         except Exception as e:
             reports.append({"window": key, "status": "events_fail", "n_events": 0,
-                            "err": str(e)[:200]})
+                            "err": str(e)[:200], "calibrated_frac": cal})
             print(f"[qc-replay] FAIL {key} events_err={e}", flush=True)
             continue
 
@@ -182,6 +235,7 @@ def main() -> int:
             "n_goals": n_goal, "n_hard_flags": len(hard),
             "scorebug": sb, "stoppage_events": extra.get("stoppage_events"),
             "adjudication": extra.get("adjudication"),
+            "calibrated_frac": cal,
             "live_s": (analytics.get("summary") or {}).get("live_calibrated_s"),
         })
         print(f"[qc-replay] {key} {status} events={len(ev)} goals={n_goal} "
