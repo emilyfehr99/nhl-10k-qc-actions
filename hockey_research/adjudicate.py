@@ -134,6 +134,9 @@ def _borderline_reason(r: pd.Series) -> str | None:
     """Why this event is ambiguous enough to spend an LLM call on."""
     ev = str(r.get("event", ""))
     meta = _meta(r)
+    # Scorebug-reconciled goals are authoritative truth, not detector calls.
+    if "synth=scorebug" in meta:
+        return None
     if ev == "GOAL":
         return "goal_call"
     if _is_synth(r):
@@ -268,7 +271,15 @@ def find_missed_candidates(ev: pd.DataFrame, pk: pd.DataFrame, max_n: int = 4) -
                     break
                 j += 1
             dur = tt[j] - tt[i]
-            if dur >= MISSED_SHOT_MIN_S:
+            # A "burst" containing teleport-step speeds is a tracking glitch,
+            # not a missed shot — real pucks don't sustain >130mph.
+            peak = 0.0
+            for q in range(i, j):
+                dtt = tt[q + 1] - tt[q]
+                if dtt <= 1e-3:
+                    continue
+                peak = max(peak, math.hypot(xx[q + 1] - xx[q], yy[q + 1] - yy[q]) / dtt * 0.6818)
+            if dur >= MISSED_SHOT_MIN_S and peak < TELEPORT_MPH:
                 tm = 0.5 * (tt[i] + tt[j])
                 # midpoint position of the burst
                 k = int(np.argmin(np.abs(tt - tm)))
@@ -536,6 +547,23 @@ def adjudicate_events(
             if verdict == "add" and conf >= MIN_ADD_CONF:
                 new_ev = str(v.get("event") or "")
                 new_tm = str(v.get("team") or "")
+                # GOAL truth is owned by scorebug reconcile + tracked crossing —
+                # an LLM-proposed goal has no trajectory evidence to verify.
+                if new_ev == "GOAL":
+                    entry["note"] = (note + " | rejected: GOAL adds not allowed").strip(" |")
+                    report["applied"].append(entry)
+                    continue
+                # Dedupe: don't add an event type already logged within 1.0s.
+                t_add = float(c["t"])
+                if len(ev_adj) and "t" in ev_adj.columns:
+                    dup = ev_adj[
+                        (ev_adj["event"].astype(str) == new_ev)
+                        & ((ev_adj["t"].astype(float) - t_add).abs() <= 1.0)
+                    ]
+                    if len(dup):
+                        entry["note"] = (note + " | rejected: duplicate near existing event").strip(" |")
+                        report["applied"].append(entry)
+                        continue
                 if new_ev and new_tm in ("HOME", "AWAY"):
                     nan = float("nan")
                     add_rows.append({
