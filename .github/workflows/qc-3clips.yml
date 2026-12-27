@@ -14,6 +14,10 @@ on:
       puck_crop:
         description: "QC_PUCK_CROP (tracked puck window px, e.g. 448; 0=off)"
         required: false
+      adjudicate:
+        description: "QC_ADJUDICATE=1: LLM-adjudicate borderline events via local ollama (adds ~10-20min)"
+        required: false
+        default: "0"
   push:
     paths:
       - "hockey_research/**"
@@ -70,6 +74,14 @@ jobs:
           test -f yolo_ultralytics/cvfh_segmentation.pt
           test -f yolo_ultralytics/puck_det_v1.pt
 
+      - name: Install Ollama (borderline-event adjudication)
+        if: inputs.adjudicate == '1'
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          (OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve > /tmp/ollama.log 2>&1 &)
+          sleep 3
+          ollama pull qwen3:1.7b
+
       - name: Run QC shard
         env:
           HOCKEY_ROOT: ${{ github.workspace }}
@@ -86,6 +98,9 @@ jobs:
           QC_STRIDE: ${{ inputs.stride || '2' }}
           QC_PLAYER_EVERY: ${{ inputs.player_every || '1' }}
           QC_PUCK_CROP: ${{ inputs.puck_crop || '0' }}
+          QC_ADJUDICATE: ${{ inputs.adjudicate || '0' }}
+          QC_ADJUDICATE_BACKEND: ollama
+          QC_ADJUDICATE_MODEL: qwen3:1.7b
         run: |
           lscpu | grep -E "Model name|^CPU\(s\)|Thread|Flags" | cut -c1-300
           python -u run_qc.py

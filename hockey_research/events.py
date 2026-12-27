@@ -1454,7 +1454,7 @@ def detect_events(
                         xg_g = predict_shot_xg(d_g, ang_g, is_rebound=is_reb_g, is_rush=is_rush_g)
                         sub_g = "CREASE_SHOT" if d_g <= 16.0 else ("SLOT_SHOT" if d_g <= 30.0 and abs(y0) <= 16.0 else "CIRCLE_SHOT")
                         v_g = min(102.0, math.hypot(x1 - x0, y1 - y0) / max(t1 - t0, 1e-4) * 0.681818)
-                        emit(f0, t0, "SHOT_ATTEMPT", f"{sub_g}_SOG", g_team, g_tid, x0, y0, f"outcome=SOG,xG={xg_g:.3f},v={v_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush={int(is_rush_g)},synth=crease_poke")
+                        emit(f0, t0, "SHOT_ATTEMPT", f"{sub_g}_SOG", g_team, g_tid, x0, y0, f"outcome=SOG,xG={xg_g:.3f},v={v_g:.0f}mph,dist={d_g:.0f}ft,ang={math.degrees(ang_g):.0f}deg,dy=0ft,rush={int(is_rush_g)},synth=crease_poke", x_end=gx_s, y_end=y1)
                     g_meta = f"v={min(106.0, last_shot['spd']*0.681818):.0f}mph" if shot_ok else ""
                     emit(f1, t1, "GOAL", "", g_team, g_tid, gx_s, y1, g_meta, x_start=x0, y_start=y0, x_end=gx_s, y_end=y1)
                     if shot_ok:

@@ -523,6 +523,7 @@ def _synthesize_net_region_goals(
             if kept:
                 seg_obs.append((k, kept))
         if len(seg_obs) < 3:
+            _fb("net_region_scan", shot=s_idx, len=sb - sa, seg_obs=len(seg_obs), tracks=0, candidates=0, min_puck_net_px=None)
             continue
 
         # Link centroids across seg frames into per-net tracks (nearest < 0.16*fw).
@@ -547,8 +548,11 @@ def _synthesize_net_region_goals(
                     tracks.append([(k, c[0], c[1])])
         tracks = [tr for tr in tracks if len(tr) >= 3]
         if not tracks:
+            _fb("net_region_scan", shot=s_idx, len=sb - sa, seg_obs=len(seg_obs), tracks=0, candidates=0, min_puck_net_px=None)
             continue
 
+        shot_min_d = float("inf")
+        shot_cands = 0
         # Scan sampled frames; net pos = nearest track obs within MAX_NET_GAP_S.
         for tr in tracks:
             obs = {k: (x, y) for k, x, y in tr}
@@ -566,6 +570,7 @@ def _synthesize_net_region_goals(
                     continue
                 nx, ny = obs[k_near]
                 d = math.hypot(pk[0] - nx, pk[1] - ny)
+                shot_min_d = min(shot_min_d, d)
                 t = f_indices[k] / fps_in
                 if entry is not None:
                     # persistence: still near net on a later det within ~0.8s
@@ -606,6 +611,13 @@ def _synthesize_net_region_goals(
                         }
             if entry is not None and persisted:
                 candidates.append({"shot": s_idx, **entry})
+                shot_cands += 1
+        _fb(
+            "net_region_scan", shot=s_idx, len=sb - sa,
+            seg_obs=len(seg_obs), tracks=len(tracks),
+            candidates=shot_cands,
+            min_puck_net_px=None if shot_min_d == float("inf") else round(shot_min_d),
+        )
 
     if not candidates:
         return []

@@ -108,7 +108,9 @@ def qc_clip(
 
     shots = ev[ev["event"].isin(["SHOT_ATTEMPT", "ONE_TIMER", "REBOUND_SHOT", "RUSH_SHOT"])]
     if len(shots):
-        off = int((shots["x_end_ft"].abs().round(1) != 89.0).sum())
+        # Synthesized image-space shots carry NaN endpoints (no homography) — nothing to project.
+        shots_proj = shots[pd.to_numeric(shots["x_end_ft"], errors="coerce").notna()]
+        off = int((shots_proj["x_end_ft"].abs().round(1) != 89.0).sum()) if len(shots_proj) else 0
         if off:
             _flag(flags, clip_id, game_id, "shot_end_off_goal_line", off, 0, "refine",
                   "projection to goal line failed")

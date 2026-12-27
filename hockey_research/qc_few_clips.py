@@ -240,7 +240,7 @@ def choose_events(pipe_ev: Path, rebuild):
     return rebuild()
 
 
-def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str):
+def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str, end: int = 0):
     """Recompute events+analytics from tracked CSVs (authoritative vs live-filter)."""
     import pandas as pd
     import qc as QC
@@ -271,7 +271,79 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str):
     (cdir / "analytics.json").write_text(json.dumps(analytics, indent=2))
     flags = QC.qc_clip(pl, pkr, pks, ev, game_id=None, clip_id=None)
     (clip_dir / "qc_flags.json").write_text(json.dumps(flags, indent=2, default=str))
-    return ev, analytics, flags
+
+    # Scorebug reconcile: the bug is part of the video, and full_game.py already
+    # uses score_changes/reconcile_goals as goal truth in production. On clips
+    # whose goal lives in uncalibrated footage this is the only signal that can
+    # recover it. QC_SCOREBUG_RECONCILE=0 disables for pure-detection QC.
+    extra: dict = {}
+    if os.environ.get("QC_SCOREBUG_RECONCILE", "1") != "0":
+        mp4 = clip_dir / "source.mp4"
+        if mp4.exists():
+            try:
+                import scorebug as SB
+
+                rows = SB.read_series(str(mp4), 0, int(end) or 10**9, home, away)
+                changes = SB.score_changes(rows)
+                ev_sb, added = SB.reconcile_goals(ev, changes, rows, fps)
+                sb_sum = {
+                    "n_rows": len(rows), "n_changes": len(changes),
+                    "changes": [{"t": round(c["t_change"], 1), "team": c["team"],
+                                 "score": c["score"]} for c in changes],
+                    "n_added": len(added),
+                    "n_goals_before": int((ev["event"] == "GOAL").sum()) if len(ev) else 0,
+                    "n_goals_after": int((ev_sb["event"] == "GOAL").sum()) if len(ev_sb) else 0,
+                }
+                (clip_dir / "scorebug_truth.json").write_text(json.dumps(sb_sum, indent=2, default=str))
+                (cdir / "scorebug_truth.json").write_text(json.dumps(sb_sum, indent=2, default=str))
+                extra["scorebug"] = sb_sum
+                if added:
+                    ev = ev_sb
+                    flags = QC.qc_clip(pl, pkr, pks, ev, game_id=None, clip_id=None)
+                    (clip_dir / "qc_flags.json").write_text(json.dumps(flags, indent=2, default=str))
+                    ev.to_csv(clip_dir / "events.csv", index=False)
+                    ev.to_csv(cdir / "events.csv", index=False)
+                    print(f"[qc] scorebug: +{len(added)} GOAL rows "
+                          f"({[c['team'] for c in changes]})", flush=True)
+            except Exception as e:
+                extra["scorebug"] = {"error": str(e)[:200]}
+                print(f"[qc] SCOREBUG_SKIPPED: {e}", flush=True)
+
+    # Optional LLM adjudication of borderline events (QC_ADJUDICATE=1).
+    # Applied verdicts replace the play-log events; both flag sets are kept so
+    # we can measure whether the AI layer helps or hurts.
+    if os.environ.get("QC_ADJUDICATE"):
+        try:
+            import adjudicate as ADJ
+
+            ev_adj, adj = ADJ.adjudicate_events(ev, pl, pks)
+            adj_sum = {k: adj.get(k) for k in (
+                "backend", "model", "n_candidates", "n_calls", "n_verdicts",
+                "n_reclassify", "n_drop", "n_error", "n_changed",
+            )}
+            (clip_dir / "adjudication_report.json").write_text(json.dumps(adj, indent=2, default=str))
+            (cdir / "adjudication_report.json").write_text(json.dumps(adj, indent=2, default=str))
+            extra["adjudication"] = adj_sum
+            if adj.get("n_changed"):
+                ev_adj.to_csv(clip_dir / "events_adjudicated.csv", index=False)
+                ev_adj.to_csv(cdir / "events_adjudicated.csv", index=False)
+                flags_adj = QC.qc_clip(pl, pkr, pks, ev_adj, game_id=None, clip_id=None)
+                (clip_dir / "qc_flags_adjudicated.json").write_text(json.dumps(flags_adj, indent=2, default=str))
+                extra["adjudication"]["flags_before"] = len(flags)
+                extra["adjudication"]["flags_after"] = len(flags_adj)
+                ev, flags = ev_adj, flags_adj
+                print(
+                    f"[qc] adjudicate: {adj_sum['n_changed']} changes "
+                    f"({adj_sum['n_reclassify']} reclass, {adj_sum['n_drop']} drop) "
+                    f"of {adj_sum['n_candidates']} borderline",
+                    flush=True,
+                )
+            else:
+                print(f"[qc] adjudicate: {adj_sum['n_candidates']} borderline, 0 applied", flush=True)
+        except Exception as e:
+            extra["adjudication"] = {"error": str(e)[:200]}
+            print(f"[qc] ADJUDICATE_SKIPPED: {e}", flush=True)
+    return ev, analytics, flags, extra
 
 
 def run_render(cmd: list[str], env: dict, log_path: Path, timeout_s: float) -> tuple[int, bool]:
@@ -424,7 +496,7 @@ def main():
             continue
 
         try:
-            ev, analytics, flags = build_events_from_cache(cdir, clip_dir, home, away)
+            ev, analytics, flags, extra = build_events_from_cache(cdir, clip_dir, home, away, end)
         except Exception as e:
             print(f"[qc] FAIL {cid} events_err={type(e).__name__}: {e}", flush=True)
             reports.append({**c, "status": "events_fail", "elapsed_s": elapsed, "n_events": 0, "err": str(e)[:200]})
@@ -509,6 +581,8 @@ def main():
             "nhl_side": nhl_side,
             "qc_flags": flags,
             "fallback_kinds": fb_kinds,
+            "adjudication": extra.get("adjudication"),
+            "scorebug": extra.get("scorebug"),
             "playlog": lines,
             "overlay": str(out_mp4) if out_mp4.exists() else None,
             "analytics_teams": {
