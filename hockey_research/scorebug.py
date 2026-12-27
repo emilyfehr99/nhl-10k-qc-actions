@@ -129,6 +129,22 @@ def locate(ocr, fr: np.ndarray, home: str, away: str) -> dict | None:
             continue  # abbrev bug with an unreadable partner row: never guess from other digits
         per = next((b for b, t, _ in toks if PERIOD_RE.match(t)), None)
         shot_rows = [_rect(b) for b, t, _ in toks if any(k in t.replace(" ", "") for k in ("SHOT", "SOG", "GOAL", "OTS"))]
+        # Shots-row bug (e.g. UTA@NSH): no abbrevs, logos flank "SHOTS <n>"
+        # counters; the score is the digit cell just left of each SHOTS label,
+        # away listed first. The shot counts themselves sit ON the shot row and
+        # must not be mistaken for scores.
+        rows = sorted(set(shot_rows), key=lambda r: r[0])
+        if per is not None and len(rows) == 2:
+            (ax0, ay0, ax1, ay1), (hx0, hy0, hx1, hy1) = rows
+            hh = max(ay1 - ay0, hy1 - hy0, 8.0)
+            def _left_cell(sx0, sy0, sy1):
+                return (sx0 - 3.4 * hh, sy0 - 0.4 * hh, sx0 - 0.15 * hh, sy1 + 1.1 * hh)
+            ca, ch = _left_cell(ax0, ay0, ay1), _left_cell(hx0, hy0, hy1)
+            if _read_score(ocr, fr[y0:y1], ca) and _read_score(ocr, fr[y0:y1], ch):
+                loc.update(away=ca, home=ch, anchor=_rect(per), anchor_ok=None)
+                if ck is not None:
+                    loc["clock"] = _rect(ck)
+                return loc
         on_shot_row = lambda r: any(abs(0.5 * (r[1] + r[3]) - 0.5 * (q[1] + q[3])) < 0.6 * (q[3] - q[1]) for q in shot_rows)  # noqa: E731
         digs = [(_rect(b), t) for b, t, c in toks if t.isdigit() and len(t) <= 2 and c >= 0.8 and not on_shot_row(_rect(b))]
         if per is None or len(digs) < 2:

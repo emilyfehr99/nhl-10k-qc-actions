@@ -312,7 +312,7 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str, en
     # Optional LLM adjudication of borderline events (QC_ADJUDICATE=1).
     # Applied verdicts replace the play-log events; both flag sets are kept so
     # we can measure whether the AI layer helps or hurts.
-    if os.environ.get("QC_ADJUDICATE"):
+    if os.environ.get("QC_ADJUDICATE", "0") not in ("", "0"):
         try:
             import adjudicate as ADJ
 
