@@ -1,0 +1,143 @@
+name: QC replay segments
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "share.google or hockeyreplays listing URL"
+        required: false
+        default: "https://share.google/y9MTiEiw6P0YHWzkG"
+      q:
+        description: "substring filter to pin the game (URL-slug fragment)"
+        required: false
+        default: ""
+      page:
+        description: "listing page"
+        required: false
+        default: "1"
+      index:
+        description: "video index on the (filtered) listing, 0-based"
+        required: false
+        default: "0"
+      from:
+        description: "window start offset in source seconds (with segment_s/n)"
+        required: false
+        default: "0"
+      segment_s:
+        description: "segment length seconds (with n>1)"
+        required: false
+        default: "300"
+      n:
+        description: "number of contiguous segments"
+        required: false
+        default: "1"
+      start:
+        description: "explicit window start seconds (overrides from/segment_s/n)"
+        required: false
+        default: ""
+      end:
+        description: "explicit window end seconds"
+        required: false
+        default: ""
+      stride:
+        description: "QC_STRIDE source stride (60fps source: 4=15fps, 6=10fps, 8=7.5fps)"
+        required: false
+        default: "6"
+      adjudicate:
+        description: "QC_ADJUDICATE=1: LLM-adjudicate borderline events via local ollama"
+        required: false
+        default: "0"
+
+concurrency:
+  group: qc-replay-${{ github.ref }}-${{ inputs.url }}-${{ inputs.q }}-${{ inputs.index }}-${{ inputs.from }}-${{ inputs.start }}
+  cancel-in-progress: true
+
+jobs:
+  qc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps (CPU torch) and the video-pull API
+        run: |
+          pip install -U pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests rapidocr-onnxruntime
+          pip install -r video_pull/requirements.txt
+
+      - name: Fetch weights from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download weights-v2 -R emilyfehr99/nhl-10k-qc-actions -p '*.zip' -D /tmp/wrel
+          z=$(ls /tmp/wrel/*.zip | head -1)
+          unzip -qo "$z" -d /tmp/nhl_unz
+          if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then
+            cp -a /tmp/nhl_unz/nhl_weights_bundle/. .
+          else
+            cp -a /tmp/nhl_unz/. .
+          fi
+          git checkout -- hockey_research || true
+          gh release download cvfh-ft -R emilyfehr99/nhl-10k-qc-actions -p cvfh_segmentation.pt -D yolo_ultralytics --clobber && echo 'CVFH: self-trained (cvfh-ft)' || echo 'CVFH: base weights'
+          test -f yolo_ultralytics/HockeyAI_model_weight.pt
+          test -f yolo_ultralytics/cvfh_segmentation.pt
+          test -f yolo_ultralytics/puck_det_v1.pt
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Install Ollama (borderline-event adjudication)
+        if: inputs.adjudicate == '1'
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          (OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve > /tmp/ollama.log 2>&1 &)
+          sleep 3
+          ollama pull qwen3:1.7b
+
+      - name: Run replay-segment QC
+        env:
+          HOCKEY_ROOT: ${{ github.workspace }}
+          HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
+          QC_STRIDE: ${{ inputs.stride || '6' }}
+          QC_ADJUDICATE: ${{ inputs.adjudicate || '0' }}
+          QC_ADJUDICATE_BACKEND: ollama
+          QC_ADJUDICATE_MODEL: qwen3:1.7b
+          CLIP_TIMEOUT_SEC: "5400"
+        run: |
+          set -euo pipefail
+          args=(python -u -m hockey_research.qc_replay_segments
+            --url "${{ inputs.url }}"
+            --page "${{ inputs.page }}"
+            --index "${{ inputs.index }}"
+            --segment-s "${{ inputs.segment_s }}"
+            --n "${{ inputs.n }}"
+            --from "${{ inputs.from }}"
+            --stride "${{ inputs.stride || '6' }}"
+            --workdir /tmp/qc_replay
+            --out qc_replay_report.json)
+          if [ -n "${{ inputs.q }}" ]; then args+=(--q "${{ inputs.q }}"); fi
+          if [ -n "${{ inputs.start }}" ]; then args+=(--start "${{ inputs.start }}" --end "${{ inputs.end }}"); fi
+          "${args[@]}"
+
+      - name: Upload QC artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qc-replay-report
+          path: |
+            qc_replay_report.json
+            /tmp/qc_replay/*/events.csv
+            /tmp/qc_replay/*/analytics.json
+            /tmp/qc_replay/*/qc_flags.json
+            /tmp/qc_replay/*/scorebug_truth.json
+            /tmp/qc_replay/*/adjudication_report.json
+            /tmp/qc_replay/*/playlog.json
+            /tmp/qc_replay/*/render.log
+          if-no-files-found: warn
+          retention-days: 14
