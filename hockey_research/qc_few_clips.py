@@ -318,8 +318,9 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str, en
 
             ev_adj, adj = ADJ.adjudicate_events(ev, pl, pks)
             adj_sum = {k: adj.get(k) for k in (
-                "backend", "model", "n_candidates", "n_calls", "n_verdicts",
-                "n_reclassify", "n_drop", "n_error", "n_changed",
+                "backend", "model", "n_candidates", "n_missed_gaps", "n_calls",
+                "n_verdicts", "n_reclassify", "n_drop", "n_add", "n_error",
+                "n_changed",
             )}
             (clip_dir / "adjudication_report.json").write_text(json.dumps(adj, indent=2, default=str))
             (cdir / "adjudication_report.json").write_text(json.dumps(adj, indent=2, default=str))
@@ -334,8 +335,10 @@ def build_events_from_cache(cdir: Path, clip_dir: Path, home: str, away: str, en
                 ev, flags = ev_adj, flags_adj
                 print(
                     f"[qc] adjudicate: {adj_sum['n_changed']} changes "
-                    f"({adj_sum['n_reclassify']} reclass, {adj_sum['n_drop']} drop) "
-                    f"of {adj_sum['n_candidates']} borderline",
+                    f"({adj_sum['n_reclassify']} reclass, {adj_sum['n_drop']} drop, "
+                    f"{adj_sum.get('n_add', 0)} add) "
+                    f"of {adj_sum['n_candidates']} borderline "
+                    f"({adj_sum.get('n_missed_gaps', 0)} gaps)",
                     flush=True,
                 )
             else:

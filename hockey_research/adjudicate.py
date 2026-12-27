@@ -27,6 +27,14 @@ MAX_CANDIDATES = 12
 BATCH_SIZE = 6
 MIN_RECLASSIFY_CONF = 0.65
 MIN_DROP_CONF = 0.75
+MIN_ADD_CONF = 0.70
+# Puck-speed ceiling for believable tracking; beyond this the "puck" is a
+# detection glitch and any event anchored to it is suspect.
+TELEPORT_MPH = 130.0
+# A puck burst at shot speed toward a net with no shot event nearby = missed shot.
+MISSED_SHOT_MPH = 55.0
+MISSED_SHOT_MIN_S = 0.25
+COVER_WINDOW_S = 1.2
 
 # Priority: lower = adjudicated first when over the cap.
 _PRIORITY = {
@@ -49,6 +57,14 @@ _PRIORITY = {
     "LOW_TO_HIGH_PASS": 5,
     "HIGH_TO_LOW_PASS": 5,
     "BREAKOUT_PASS": 5,
+    "GOALIE_SCREEN": 3,
+    "ENTRY_DENIAL": 3,
+    "DUMP_IN_RECOVERY": 3,
+    "ICING": 4,
+    "FACEOFF": 6,
+    # synthetic additions proposed by the coverage audit
+    "__missed_shot__": 2,
+    "__missed_zone__": 4,
 }
 
 SYSTEM_PROMPT = """You are an expert NHL hockey analyst adjudicating borderline calls
@@ -84,6 +100,12 @@ Rules:
 - Puck-battle calls: the winner is the team that emerges with possession —
   look at who controls the puck 1-2s after the engagement, not who touched it
   first.
+- Some candidates are NOT existing events: they are gaps the coverage audit
+  found in the puck trajectory (e.g. a 70mph puck burst toward a net with no
+  SHOT_ATTEMPT logged). For those, verdict "add" creates the missing event —
+  fill event/subtype/team from the trajectory evidence — or "reject" if the
+  burst was a pass, a clear, or a tracking glitch. Never "add" a GOAL unless
+  the puck clearly crosses the goal line inside the mouth (|y|<=4.3).
 - Be conservative: borderline geometry means you should usually keep with
   moderate confidence, not reclassify on a hunch.
 - Synthesized events (meta contains synth=) came from fallback detectors on
@@ -119,6 +141,11 @@ def _borderline_reason(r: pd.Series) -> str | None:
     if ev == "PUCK_BATTLE":
         return "puck_battle_winner"
     if ev == "TURNOVER":
+        sub0 = str(r.get("subtype", "") or "")
+        if "GIVEAWAY" in sub0:
+            return "giveaway_call"
+        if "TAKEAWAY" in sub0 or "PASS_INTERCEPT" in sub0:
+            return "takeaway_call"
         return "contested_turnover"
     if ev in ("ZONE_ENTRY", "ZONE_EXIT"):
         v = _v_mph(meta)
@@ -130,6 +157,22 @@ def _borderline_reason(r: pd.Series) -> str | None:
             return "contested_gap"
         if "v=skate" in meta:
             return "skater_carry_inferred"
+    # Event-type-specific judgment calls take precedence over generic
+    # shot-boundary heuristics — the subtype IS the ambiguity.
+    if ev == "REBOUND_SHOT":
+        return "rebound_timing"
+    if ev == "ONE_TIMER":
+        return "one_timer_call"
+    if ev == "ENTRY_DENIAL":
+        return "entry_denial_kind"
+    if ev == "DUMP_IN_RECOVERY":
+        return "dump_recovery"
+    if ev == "ICING":
+        return "icing_call"
+    if ev == "GOALIE_SCREEN":
+        return "goalie_screen_call"
+    if ev == "FACEOFF":
+        return "faceoff_boundary"
     if ev in ("SHOT_ATTEMPT", "ONE_TIMER", "REBOUND_SHOT", "RUSH_SHOT", "BLOCKED_SHOT"):
         v = _v_mph(meta)
         try:
@@ -140,20 +183,162 @@ def _borderline_reason(r: pd.Series) -> str | None:
             return "shot_speed_boundary"
         if "outcome=WIDE" in meta and v is not None and v >= 70.0:
             return "fast_wide_shot"
+        # SOG/WIDE/BLOCKED outcome boundary: moderate speed or a "wide" call
+        # that still carried high xG — the goal-line projection decided it.
+        if ("outcome=WIDE" in meta or "outcome=BLOCKED" in meta) and v is not None and v < 75.0:
+            return "outcome_boundary"
+        # xG inconsistent with distance/angle → possible bad homography.
+        mxg = re.search(r"xG=([0-9.]+)", meta)
+        if mxg and dist is not None:
+            xg = float(mxg.group(1))
+            if (xg >= 0.25 and dist >= 55.0) or (xg <= 0.02 and dist <= 15.0):
+                return "xg_outlier"
     return None
 
 
-def select_borderline(ev: pd.DataFrame, max_n: int = MAX_CANDIDATES) -> list[dict]:
-    """Pick the events worth adjudicating, priority-ordered."""
-    if not len(ev):
-        return []
-    cands = []
-    for i, r in ev.iterrows():
-        reason = _borderline_reason(r)
-        if reason is None:
+def _puck_burst_suspect(pk: pd.DataFrame, t0: float, win: float = 0.4) -> bool:
+    """True if puck speed near t0 exceeds believable tracking (>130mph) —
+    events anchored to a teleporting 'puck' are usually glitches."""
+    if pk is None or not len(pk) or "t" not in pk.columns:
+        return False
+    p = pk.dropna(subset=["x_ft", "y_ft", "t"])
+    p = p[(p["t"] >= t0 - win) & (p["t"] <= t0 + win)].sort_values("t")
+    if len(p) < 2:
+        return False
+    x = p["x_ft"].astype(float).values
+    y = p["y_ft"].astype(float).values
+    tt = p["t"].astype(float).values
+    for i in range(1, len(p)):
+        dt = tt[i] - tt[i - 1]
+        if dt <= 1e-3:
             continue
-        pri = _PRIORITY.get(str(r.get("event", "")), 9)
-        cands.append({"idx": int(i), "reason": reason, "pri": pri, "t": float(r.get("t", 0.0))})
+        mph = math.hypot(x[i] - x[i - 1], y[i] - y[i - 1]) / dt * 0.6818
+        if mph > TELEPORT_MPH:
+            return True
+    return False
+
+
+def find_missed_candidates(ev: pd.DataFrame, pk: pd.DataFrame, max_n: int = 4) -> list[dict]:
+    """Coverage audit: puck-trajectory evidence of events the detector missed.
+
+    Two gap classes:
+      - missed_shot: puck burst >=55mph for >=0.25s with no SHOT_ATTEMPT/GOAL
+        within COVER_WINDOW_S (passes and clears are slower or cross lines).
+      - missed_zone: puck x crossing a blue line (|x|=25) with no ZONE_ENTRY/
+        ZONE_EXIT within COVER_WINDOW_S.
+    Only calibrated puck tracks (finite x_ft/y_ft) are usable.
+    """
+    if pk is None or not len(pk) or "t" not in pk.columns or not len(ev):
+        return []
+    p = pk.dropna(subset=["x_ft", "y_ft", "t"]).sort_values("t")
+    if len(p) < 8:
+        return []
+    tt = p["t"].astype(float).values
+    xx = p["x_ft"].astype(float).values
+    yy = p["y_ft"].astype(float).values
+
+    ev_t = ev["t"].astype(float).values if "t" in ev.columns else np.array([])
+    shot_ev = ev[ev["event"].isin(["SHOT_ATTEMPT", "ONE_TIMER", "REBOUND_SHOT",
+                                    "RUSH_SHOT", "BLOCKED_SHOT", "GOAL"])]
+    shot_t = shot_ev["t"].astype(float).values if len(shot_ev) else np.array([])
+    zone_ev = ev[ev["event"].isin(["ZONE_ENTRY", "ZONE_EXIT"])]
+    zone_t = zone_ev["t"].astype(float).values if len(zone_ev) else np.array([])
+
+    def _covered(times: np.ndarray, t: float) -> bool:
+        return bool(len(times) and np.min(np.abs(times - t)) <= COVER_WINDOW_S)
+
+    missed = []
+    # --- missed shots: sustained high-speed puck runs ---
+    n = len(p)
+    i = 0
+    while i < n - 1:
+        dt = tt[i + 1] - tt[i]
+        if dt <= 1e-3:
+            i += 1
+            continue
+        mph = math.hypot(xx[i + 1] - xx[i], yy[i + 1] - yy[i]) / dt * 0.6818
+        if mph >= MISSED_SHOT_MPH:
+            j = i
+            while j + 1 < n:
+                dtt = tt[j + 1] - tt[j]
+                if dtt <= 1e-3:
+                    break
+                m2 = math.hypot(xx[j + 1] - xx[j], yy[j + 1] - yy[j]) / dtt * 0.6818
+                if m2 < MISSED_SHOT_MPH * 0.7:
+                    break
+                j += 1
+            dur = tt[j] - tt[i]
+            if dur >= MISSED_SHOT_MIN_S:
+                tm = 0.5 * (tt[i] + tt[j])
+                # midpoint position of the burst
+                k = int(np.argmin(np.abs(tt - tm)))
+                if not _covered(shot_t, tm):
+                    missed.append({
+                        "idx": None, "kind": "__missed_shot__",
+                        "reason": "missed_shot", "pri": _PRIORITY["__missed_shot__"],
+                        "t": float(tm), "x": float(xx[k]), "y": float(yy[k]),
+                        "mph": round(mph, 1), "dur": round(dur, 2),
+                    })
+            i = j + 1
+        else:
+            i += 1
+
+    # --- missed zone events: blue-line crossings (x=±25) ---
+    for i in range(1, n):
+        x0, x1 = xx[i - 1], xx[i]
+        if (x0 - 25.0) * (x1 - 25.0) < 0 or (x0 + 25.0) * (x1 + 25.0) < 0:
+            # interpolate crossing time/position
+            f = abs(25.0 - x0) / max(abs(x1 - x0), 1e-6) if abs(x1 - x0) > 1e-6 else 0.5
+            tc = tt[i - 1] + f * (tt[i] - tt[i - 1])
+            yc = yy[i - 1] + f * (yy[i] - yy[i - 1])
+            xc = 25.0 if x0 < 25.0 <= x1 or x1 < 25.0 <= x0 else -25.0
+            # only count crossings into offensive half with reasonable y (not behind net x-wise impossible anyway)
+            if abs(yc) > 45.0:
+                continue
+            if not _covered(zone_t, tc):
+                missed.append({
+                    "idx": None, "kind": "__missed_zone__",
+                    "reason": "missed_zone_entry", "pri": _PRIORITY["__missed_zone__"],
+                    "t": float(tc), "x": float(xc), "y": float(yc),
+                })
+
+    # de-dup zone crossings within 2s of each other
+    missed.sort(key=lambda c: c["t"])
+    out = []
+    for c in missed:
+        if c["kind"] == "__missed_zone__" and any(
+            o["kind"] == "__missed_zone__" and abs(o["t"] - c["t"]) < 2.0 for o in out
+        ):
+            continue
+        out.append(c)
+        if len(out) >= max_n * 2:
+            break
+    return out
+
+
+def select_borderline(ev: pd.DataFrame, pk: pd.DataFrame | None = None,
+                      max_n: int = MAX_CANDIDATES,
+                      missed: list[dict] | None = None) -> list[dict]:
+    """Pick the events worth adjudicating, priority-ordered.
+
+    `missed` carries coverage-audit candidates (idx=None, kind=__missed_*);
+    they compete for the same budget so a clip full of borderline calls
+    doesn't starve gap detection — and vice versa.
+    """
+    cands = list(missed or [])
+    if len(ev):
+        for i, r in ev.iterrows():
+            reason = _borderline_reason(r)
+            pri = _PRIORITY.get(str(r.get("event", "")), 9)
+            if pk is not None and reason is not None and _puck_burst_suspect(
+                pk, float(r.get("t", 0.0))
+            ):
+                reason = "teleport_suspect"
+                pri = min(pri, 1)
+            if reason is None:
+                continue
+            cands.append({"idx": int(i), "reason": reason, "pri": pri,
+                          "t": float(r.get("t", 0.0))})
     cands.sort(key=lambda c: (c["pri"], c["t"]))
     return cands[:max_n]
 
@@ -227,8 +412,23 @@ def build_prompt(cands: list[dict], ev: pd.DataFrame, pl: pd.DataFrame, pk: pd.D
     """Render one adjudication batch: numbered candidates with trajectory context."""
     blocks = []
     for n, c in enumerate(cands):
+        t = float(c.get("t", 0.0))
+        if c.get("idx") is None:
+            # Coverage-audit gap: no event row exists — judge from trajectory.
+            kind = "missed shot" if c.get("kind") == "__missed_shot__" else "missed zone entry/exit"
+            extra = ""
+            if c.get("mph") is not None:
+                extra = f" burst_mph={c['mph']} dur={c.get('dur', 0)}s"
+            blocks.append(
+                f"CANDIDATE {n} (why flagged: {c['reason']} — {kind} at "
+                f"xy=({c.get('x', 0.0):.1f},{c.get('y', 0.0):.1f}){extra}):\n"
+                f"  NO EVENT LOGGED at this time — decide if one is missing.\n"
+                f"{_puck_path(pk, t, window=2.0)}\n"
+                f"{_nearest_skaters(pl, t, float(c.get('x', 0.0)), float(c.get('y', 0.0)))}\n"
+                f"{_event_neighbors(ev, _nearest_ev_idx(ev, t))}"
+            )
+            continue
         r = ev.iloc[c["idx"]]
-        t = float(r.get("t", 0.0))
         try:
             x0, y0 = float(r.get("x_ft", 0.0) or 0.0), float(r.get("y_ft", 0.0) or 0.0)
         except Exception:
@@ -244,6 +444,14 @@ def build_prompt(cands: list[dict], ev: pd.DataFrame, pl: pd.DataFrame, pk: pd.D
             f"{_event_neighbors(ev, c['idx'])}"
         )
     return "Adjudicate these borderline event detections.\n\n" + "\n\n".join(blocks)
+
+
+def _nearest_ev_idx(ev: pd.DataFrame, t: float) -> int:
+    """Index of the event nearest in time (for context windowing)."""
+    if not len(ev) or "t" not in ev.columns:
+        return 0
+    d = (ev["t"].astype(float) - t).abs()
+    return int(d.idxmin())
 
 
 def _extract_json(text: str) -> list[dict]:
@@ -268,19 +476,24 @@ def adjudicate_events(
     report: dict = {
         "backend": backend, "model": model,
         "n_candidates": 0, "n_calls": 0, "n_verdicts": 0,
-        "n_reclassify": 0, "n_drop": 0, "n_error": 0, "applied": [],
+        "n_reclassify": 0, "n_drop": 0, "n_add": 0, "n_error": 0, "applied": [],
     }
     if not len(ev):
         return ev, report
 
-    cands = select_borderline(ev, max_n=max_n)
+    missed = find_missed_candidates(ev, pk, max_n=max(2, max_n // 3))
+    report["n_missed_gaps"] = len(missed)
+    cands = select_borderline(ev, pk=pk, max_n=max_n, missed=missed)
     report["n_candidates"] = len(cands)
     if not cands:
         return ev, report
 
+    # Key verdicts by candidate slot in `cands` — missed candidates share
+    # idx=None and would collide under an events-index key.
     verdicts: dict[int, dict] = {}
     for b0 in range(0, len(cands), BATCH_SIZE):
         batch = cands[b0:b0 + BATCH_SIZE]
+        batch_pos = {n: b0 + n for n in range(len(batch))}
         try:
             if backend == "ollama":
                 text = CVE.call_ollama(build_prompt(batch, ev, pl, pk), model, system=SYSTEM_PROMPT)
@@ -294,8 +507,8 @@ def adjudicate_events(
                 if not isinstance(v, dict):
                     continue
                 n = v.get("i")
-                if isinstance(n, int) and 0 <= n < len(batch):
-                    verdicts[batch[n]["idx"]] = v
+                if isinstance(n, int) and n in batch_pos:
+                    verdicts[batch_pos[n]] = v
         except Exception as e:
             report["n_error"] += 1
             report.setdefault("errors", []).append(str(e)[:200])
@@ -306,15 +519,50 @@ def adjudicate_events(
 
     ev_adj = ev.copy()
     drop_idx = []
-    for idx, v in verdicts.items():
+    add_rows = []
+    for pos, v in verdicts.items():
+        c = cands[pos]
         verdict = str(v.get("verdict", "keep")).lower()
         conf = float(v.get("confidence", 0.0) or 0.0)
+        note = str(v.get("note", ""))[:120]
+
+        if c.get("idx") is None:
+            # Coverage-audit candidate: only "add" or "reject" are meaningful.
+            entry = {
+                "idx": None, "t": float(c.get("t", 0.0)), "kind": c.get("kind"),
+                "reason": c.get("reason"), "verdict": verdict,
+                "confidence": conf, "note": note, "applied": False,
+            }
+            if verdict == "add" and conf >= MIN_ADD_CONF:
+                new_ev = str(v.get("event") or "")
+                new_tm = str(v.get("team") or "")
+                if new_ev and new_tm in ("HOME", "AWAY"):
+                    nan = float("nan")
+                    add_rows.append({
+                        "frame": int(round(float(c["t"]) * 60)),
+                        "t": round(float(c["t"]), 3),
+                        "event": new_ev,
+                        "subtype": str(v.get("subtype") or ""),
+                        "team": new_tm, "track_id": -1,
+                        "x_ft": round(float(c.get("x", nan)), 1) if c.get("x") is not None else nan,
+                        "y_ft": round(float(c.get("y", nan)), 1) if c.get("y") is not None else nan,
+                        "x_start_ft": nan, "y_start_ft": nan,
+                        "x_end_ft": nan, "y_end_ft": nan,
+                        "meta": f"synth=llm_gap_audit,adj=llm,src={c.get('reason')}",
+                    })
+                    entry["applied"] = True
+                    entry["new_event"] = new_ev
+                    report["n_add"] += 1
+            report["applied"].append(entry)
+            continue
+
+        idx = c["idx"]
         orig = ev_adj.loc[idx]
         entry = {
             "idx": int(idx), "t": float(orig.get("t", 0.0)),
             "event": str(orig.get("event", "")), "subtype": str(orig.get("subtype", "")),
             "team": str(orig.get("team", "")), "verdict": verdict,
-            "confidence": conf, "note": str(v.get("note", ""))[:120],
+            "confidence": conf, "note": note,
             "applied": False,
         }
         if verdict == "drop" and conf >= MIN_DROP_CONF:
@@ -341,8 +589,12 @@ def adjudicate_events(
         report["applied"].append(entry)
 
     if drop_idx:
-        ev_adj = ev_adj.drop(index=drop_idx).reset_index(drop=True)
-    report["n_changed"] = report["n_reclassify"] + report["n_drop"]
+        ev_adj = ev_adj.drop(index=drop_idx)
+    if add_rows:
+        ev_adj = pd.concat([ev_adj, pd.DataFrame(add_rows)], ignore_index=True)
+    if drop_idx or add_rows:
+        ev_adj = ev_adj.sort_values(["t", "frame"]).reset_index(drop=True)
+    report["n_changed"] = report["n_reclassify"] + report["n_drop"] + report["n_add"]
     return ev_adj, report
 
 
@@ -366,7 +618,7 @@ def main() -> int:
     out = args.out or str(Path(args.events).with_name("events_adjudicated.csv"))
     ev_adj.to_csv(out, index=False)
     Path(out).with_name("adjudication_report.json").write_text(json.dumps(report, indent=2, default=str))
-    print(json.dumps({k: report[k] for k in ("n_candidates", "n_calls", "n_verdicts", "n_reclassify", "n_drop", "n_error", "n_changed")}, indent=2))
+    print(json.dumps({k: report.get(k) for k in ("n_candidates", "n_missed_gaps", "n_calls", "n_verdicts", "n_reclassify", "n_drop", "n_add", "n_error", "n_changed")}, indent=2))
     return 0
 
 
