@@ -201,7 +201,7 @@ class SegmentationProcessor:
             if class_name in ["BlueLine", "RedCenterLine", "GoalLine"]:
                 # For lines, extract line segments
                 features[class_name] = self._extract_line_segments(mask_uint8, class_name)
-            elif class_name in ["RedCircle", "FaceoffCircle"]:
+            elif class_name in ["RedCircle", "FaceoffCircle", "BlueCircle"]:
                 # For circles, extract ellipses
                 if class_name == "RedCircle":
                     # Treat RedCircle as FaceoffCircle since that's what they actually are
@@ -211,6 +211,12 @@ class SegmentationProcessor:
                             features["FaceoffCircle"] = []
                         features["FaceoffCircle"].extend(circle_features)
                         logger.info(f"Converted {len(circle_features)} RedCircle features to FaceoffCircle")
+                elif class_name == "BlueCircle":
+                    # Center-ice circle -> its own key: foot position is always (0,0),
+                    # unlike faceoff dots which sit at (±69, ±22) and need end assignment
+                    circle_features = self._extract_circles(mask_uint8)
+                    if circle_features:
+                        features["CenterCircle"] = circle_features
                 else:
                     features[class_name] = self._extract_circles(mask_uint8)
         

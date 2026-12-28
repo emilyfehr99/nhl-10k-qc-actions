@@ -477,71 +477,155 @@ def solve_homography_from_features(
         unclipped.extend([_is_inside(top), _is_inside(bot)])
         matched_names.extend(["goal_top", "goal_bot"])
 
-    if circles:
-        circles.sort(key=lambda c: c[1])
-        x_ft = 69.0 * side
-        if len(circles) >= 2:
-            src_pts.extend([circles[0], circles[-1]])
-            dst_pts.extend([(x_ft, -22.0), (x_ft, 22.0)])
-            unclipped.extend([True, True])
-            matched_names.extend(["fo_top", "fo_bot"])
-        else:
-            cy = circles[0][1]
-            y_ft = -22.0 if cy < 0.5 * h else 22.0
-            src_pts.append(circles[0])
-            dst_pts.append((x_ft, y_ft))
-            unclipped.append(True)
-            matched_names.append("fo_single")
+    # Center-ice circle (BlueCircle class): foot position is unambiguous — (0, 0).
+    for c in _circle_centers(features.get("CenterCircle", []))[:2]:
+        src_pts.append(c)
+        dst_pts.append((0.0, 0.0))
+        unclipped.append(True)
+        matched_names.append("center_ice")
 
-    if len(src_pts) < 4:
-        return None
+    blue_n = len(blue_lines)
 
-    src_arr = np.array(src_pts, dtype=np.float64)
-    dst_arr = np.array(dst_pts, dtype=np.float64)
-    unclipped_arr = np.array(unclipped, dtype=bool)
-    method = cv2.RANSAC if len(src_pts) >= 5 else 0
-    H_img_to_ft, _ = cv2.findHomography(src_arr, dst_arr, method, 8.0)
-    if H_img_to_ft is None:
-        return None
-
-    # Refine against full line + circle conic manifolds when raw segmentation masks are available
-    resid_ft = float("nan")
-    n_constraints = len(src_pts) * 2
-    if raw_masks:
-        H_img_to_ft, resid_ft, n_constraints = _refine_homography_manifolds(
-            H_img_to_ft, raw_masks, frame_hw, side, len(blue_lines), src_arr, dst_arr, unclipped_arr
-        )
-
-    try:
-        H_ft_to_img = np.linalg.inv(H_img_to_ft)
-    except np.linalg.LinAlgError:
-        return None
-
-    proj = image_to_feet(H_ft_to_img, dst_arr)
-    err_px = np.linalg.norm(proj - src_arr, axis=1)
-    # Only measure pixel reprojection on unclipped anchors (clipped mask endpoints are NOT true y=±42.5 boards!)
-    eval_err = err_px[unclipped_arr] if np.any(unclipped_arr) else err_px
-    resid_px = float(np.median(eval_err))
-    ctr_ft = image_to_feet(H_img_to_ft, np.array([[0.5 * w, 0.55 * h]]))[0]
-    if not np.isfinite(ctr_ft).all() or abs(ctr_ft[0]) > 115.0 or abs(ctr_ft[1]) > 55.0:
-        return None
-    if np.isfinite(resid_ft) and n_constraints >= 16:
-        # Overdetermined manifold fit: trust physical rink-plane error (ft), with generous anchor sanity bound
-        if resid_ft > 2.5 or resid_px > 40.0:
+    def _try(src_pts_v: list, dst_pts_v: list, unclipped_v: list,
+             names_v: list) -> dict | None:
+        src_arr = np.array(src_pts_v, dtype=np.float64)
+        dst_arr = np.array(dst_pts_v, dtype=np.float64)
+        unclipped_arr = np.array(unclipped_v, dtype=bool)
+        method = cv2.RANSAC if len(src_pts_v) >= 5 else 0
+        H_img_to_ft, _ = cv2.findHomography(src_arr, dst_arr, method, 8.0)
+        if H_img_to_ft is None:
             return None
-    elif resid_px > 25.0:
-        return None
-    if not validate_homography(H_img_to_ft, frame_hw):
-        return None
-    return {
-        "H_image_to_feet": H_img_to_ft.tolist(),
-        "H_plane_to_image": H_ft_to_img.tolist(),
-        "residual_px": resid_px,
-        "residual_ft": resid_ft,
-        "n_constraints": int(n_constraints),
-        "groups": matched_names,
-        "n_pts": len(src_pts),
-    }
+
+        # Refine against full line + circle conic manifolds when raw masks exist
+        resid_ft = float("nan")
+        n_constraints = len(src_pts_v) * 2
+        if raw_masks:
+            H_img_to_ft, resid_ft, n_constraints = _refine_homography_manifolds(
+                H_img_to_ft, raw_masks, frame_hw, side, blue_n,
+                src_arr, dst_arr, unclipped_arr
+            )
+
+        try:
+            H_ft_to_img = np.linalg.inv(H_img_to_ft)
+        except np.linalg.LinAlgError:
+            return None
+
+        proj = image_to_feet(H_ft_to_img, dst_arr)
+        err_px = np.linalg.norm(proj - src_arr, axis=1)
+        eval_err = err_px[unclipped_arr] if np.any(unclipped_arr) else err_px
+        resid_px = float(np.median(eval_err))
+        ctr_ft = image_to_feet(H_img_to_ft, np.array([[0.5 * w, 0.5 * h]]))[0]
+        if not np.isfinite(ctr_ft).all() or abs(ctr_ft[0]) > 115.0 or abs(ctr_ft[1]) > 55.0:
+            return None
+        if np.isfinite(resid_ft) and n_constraints >= 16:
+            if resid_ft > 2.5 or resid_px > 40.0:
+                return None
+        elif resid_px > 25.0:
+            return None
+        if not validate_homography(H_img_to_ft, frame_hw):
+            return None
+        return {
+            "H_image_to_feet": H_img_to_ft.tolist(),
+            "H_plane_to_image": H_ft_to_img.tolist(),
+            "residual_px": resid_px,
+            "residual_ft": resid_ft,
+            "n_constraints": int(n_constraints),
+            "groups": names_v,
+            "n_pts": len(src_pts_v),
+        }
+
+    # Faceoff-circle correspondences are the ambiguous part: detected dots must
+    # be paired into same-end pairs (dots of one end share foot-x = ±69 and sit
+    # at y = ±22) and each pair assigned to an end. With >=3 dots visible the
+    # old top/bottom heuristic picked a mismatched pair and produced garbage H.
+    # Generate plausible variants, best-first; _try validates each.
+    circle_variants = _faceoff_variants(circles, side, h, goal_lines, blue_lines, center_lines)
+    base_src, base_dst = list(src_pts), list(dst_pts)
+    base_unc, base_names = list(unclipped), list(matched_names)
+
+    best = None
+    for var in circle_variants:
+        s2 = base_src + [p for p, _, _ in var]
+        d2 = base_dst + [q for _, q, _ in var]
+        u2 = base_unc + [True] * len(var)
+        n2 = base_names + [nm for _, _, nm in var]
+        if len(s2) < 4:
+            continue
+        res = _try(s2, d2, u2, n2)
+        if res is not None:
+            best = res
+            break
+    return best
+
+
+def _faceoff_variants(circles: list, side: int, h: int,
+                      goal_lines: list, blue_lines: list,
+                      center_lines: list) -> list[list[tuple]]:
+    """Candidate (img_pt -> foot_pt) correspondence sets for detected faceoff
+    dots, best-first. Each variant is a list of (src, dst, name)."""
+    if not circles:
+        return [[]]
+    variants: list[list[tuple]] = []
+
+    def _pair_pts(pair: list, x_ft: float) -> list[tuple]:
+        pair = sorted(pair, key=lambda c: c[1])
+        return [(pair[0], (x_ft, -22.0), "fo_top"),
+                (pair[1], (x_ft, 22.0), "fo_bot")]
+
+    if len(circles) == 1:
+        cy = circles[0][1]
+        y_ft = -22.0 if cy < 0.5 * h else 22.0
+        variants.append([(circles[0], (69.0 * side, y_ft), "fo_single")])
+        variants.append([(circles[0], (-69.0 * side, y_ft), "fo_single")])
+        return variants
+
+    if len(circles) == 2:
+        cs = sorted(circles, key=lambda c: c[1])
+        variants.append(_pair_pts(cs, 69.0 * side))
+        variants.append(_pair_pts(cs, -69.0 * side))
+        return variants
+
+    # >=3 dots: greedily pair nearest neighbors in image space — dots of the
+    # same end project close together; dots of opposite ends are far apart.
+    pts = list(circles)
+    pairs: list[list] = []
+    while len(pts) >= 2:
+        best_i, best_j, best_d = 0, 1, float("inf")
+        for i in range(len(pts)):
+            for j in range(i + 1, len(pts)):
+                d = float(np.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]))
+                if d < best_d:
+                    best_i, best_j, best_d = i, j, d
+        pairs.append(sorted([pts[best_i], pts[best_j]], key=lambda c: c[1]))
+        pts = [p for k, p in enumerate(pts) if k not in (best_i, best_j)]
+
+    # Reference image-x for the goal_lines[0] end (mapped to x = 89*side):
+    # the pair nearest it in image-x belongs to that end (dots at 69*side).
+    ref_x = None
+    if goal_lines:
+        gl = goal_lines[0]  # (top, bot) endpoint pair -> mean image-x
+        ref_x = 0.5 * (gl[0][0] + gl[1][0])
+    elif blue_lines:
+        # nearest blue line to the side sign acts as the end reference
+        bxs = [0.5 * (b[0][0] + b[1][0]) for b in blue_lines]
+        ref_x = bxs[0] if side > 0 else bxs[-1]
+    elif center_lines:
+        cl = center_lines[0]
+        ref_x = 0.5 * (cl[0][0] + cl[1][0])
+
+    if len(pairs) == 2:
+        (pa, pb) = pairs
+        ax = 0.5 * (pa[0][0] + pa[1][0])
+        bx = 0.5 * (pb[0][0] + pb[1][0])
+        near, far = (pa, pb) if (ref_x is None or abs(ax - ref_x) <= abs(bx - ref_x)) else (pb, pa)
+        # near pair -> same end as reference (x = 69*side); far pair -> opposite
+        variants.append(_pair_pts(near, 69.0 * side) + _pair_pts(far, -69.0 * side))
+        variants.append(_pair_pts(near, -69.0 * side) + _pair_pts(far, 69.0 * side))
+    else:
+        # single pair + leftover dots: use the pair, try both end signs
+        variants.append(_pair_pts(pairs[0], 69.0 * side))
+        variants.append(_pair_pts(pairs[0], -69.0 * side))
+    return variants
 
 
 def smooth_homography_pgl3(H_prev: np.ndarray, H_curr: np.ndarray, alpha: float, frame_hw: tuple[int, int]) -> np.ndarray:
