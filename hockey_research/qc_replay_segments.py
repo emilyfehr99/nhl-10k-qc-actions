@@ -76,20 +76,26 @@ def run_segment(work: Path, src: Path, home: str, away: str, nframes: int,
     return rc, timed_out
 
 
-def _frame_stats(src: Path, nframes: int, n: int = 12) -> tuple[float, float] | None:
-    """(mean luminance 0-255, white-pixel fraction) over ~n sampled frames.
+def _frame_stats(src: Path, nframes: int, n: int = 16) -> tuple[float, float, float] | None:
+    """(mean luminance, mean white fraction, game-frame fraction) over ~n samples.
 
     Broadcast hockey ice reads bright (mean ~130-160, white 10-60%); dark
     segments — pregame shows, cinematic bumps, studio footage — sit near
     mean 30-70 with ~1% white and can never calibrate, so we skip the
     expensive render entirely.
+
+    Averages lie on mixed windows: a 600s segment that is 80% dark pregame
+    show + 20% bright promo still averages bright enough to pass, then burns
+    ~40min rendering footage that calibrates ~2%. So we also return the
+    fraction of sampled frames that individually look like broadcast hockey
+    (lum >= 90 AND white >= 0.10) — the gate skips when that fraction is low.
     """
     import cv2
     cap = cv2.VideoCapture(str(src))
     if not cap.isOpened():
         return None
     step = max(1, int(nframes) // n)
-    lum, white = [], []
+    lum, white, game = [], [], []
     idx = 0
     while len(lum) < n:
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
@@ -98,13 +104,17 @@ def _frame_stats(src: Path, nframes: int, n: int = 12) -> tuple[float, float] | 
             break
         g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
         hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
-        lum.append(float(g.mean()))
-        white.append(float(((hsv[:, :, 1] < 60) & (hsv[:, :, 2] > 180)).mean()))
+        l = float(g.mean())
+        w = float(((hsv[:, :, 1] < 60) & (hsv[:, :, 2] > 180)).mean())
+        lum.append(l)
+        white.append(w)
+        game.append(1.0 if (l >= 90.0 and w >= 0.10) else 0.0)
         idx += step
     cap.release()
     if not lum:
         return None
-    return sum(lum) / len(lum), sum(white) / len(white)
+    return (sum(lum) / len(lum), sum(white) / len(white),
+            sum(game) / len(game))
 
 
 def _calibrated_frac(work: Path) -> float | None:
@@ -241,14 +251,20 @@ def main() -> int:
 
         stats = _frame_stats(src, nframes)
         if stats is not None:
-            mean_lum, white_frac = stats
-            if mean_lum < 90 and white_frac < 0.10:
+            mean_lum, white_frac, game_frac = stats
+            # Skip when the window is mostly non-hockey: either uniformly dark
+            # (old check) or <30% of sampled frames look like broadcast ice.
+            # The fraction check catches mixed windows (bright promos/studio
+            # segments lifting the average) that render ~2% calibrated.
+            if (mean_lum < 90 and white_frac < 0.10) or game_frac < 0.30:
                 _dump_frames(src, work, nframes)
                 reports.append({"window": key, "status": "non_game_footage",
                                 "n_events": 0, "mean_luminance": round(mean_lum, 1),
-                                "white_frac": round(white_frac, 3)})
+                                "white_frac": round(white_frac, 3),
+                                "game_frac": round(game_frac, 3)})
                 print(f"[qc-replay] {key} non-game footage "
-                      f"(lum={mean_lum:.0f} white={white_frac:.2f}) — skipping render",
+                      f"(lum={mean_lum:.0f} white={white_frac:.2f} "
+                      f"game={game_frac:.2f}) — skipping render",
                       flush=True)
                 continue
 
