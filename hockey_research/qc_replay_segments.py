@@ -76,6 +76,37 @@ def run_segment(work: Path, src: Path, home: str, away: str, nframes: int,
     return rc, timed_out
 
 
+def _frame_stats(src: Path, nframes: int, n: int = 12) -> tuple[float, float] | None:
+    """(mean luminance 0-255, white-pixel fraction) over ~n sampled frames.
+
+    Broadcast hockey ice reads bright (mean ~130-160, white 10-60%); dark
+    segments — pregame shows, cinematic bumps, studio footage — sit near
+    mean 30-70 with ~1% white and can never calibrate, so we skip the
+    expensive render entirely.
+    """
+    import cv2
+    cap = cv2.VideoCapture(str(src))
+    if not cap.isOpened():
+        return None
+    step = max(1, int(nframes) // n)
+    lum, white = [], []
+    idx = 0
+    while len(lum) < n:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, fr = cap.read()
+        if not ok:
+            break
+        g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
+        lum.append(float(g.mean()))
+        white.append(float(((hsv[:, :, 1] < 60) & (hsv[:, :, 2] > 180)).mean()))
+        idx += step
+    cap.release()
+    if not lum:
+        return None
+    return sum(lum) / len(lum), sum(white) / len(white)
+
+
 def _calibrated_frac(work: Path) -> float | None:
     """Parse 'CALIBRATED: X/Y (Z%)' from render.log → calibrated fraction."""
     try:
@@ -145,11 +176,13 @@ def main() -> int:
                 body = GV.links(args.url, p, args.q or None)
                 items = body.get("links") or []
                 if items:
-                    # probe() does not return the listing title — take it
-                    # from the matched link item like build_plan does
-                    link_title = str(items[min(index_i, len(items) - 1)].get("title") or "")
-                    meta = GV.probe(args.url, min(index_i, len(items) - 1), p, args.q or None)
-                    page_i, index_i = p, min(index_i, len(items) - 1)
+                    # q filters server-side, but pick the item with a real
+                    # 'Away @ Home' title in case the listing has dupes
+                    pick = next((i for i, it in enumerate(items)
+                                 if " @ " in str(it.get("title") or "")), 0)
+                    link_title = str(items[pick].get("title") or "")
+                    meta = GV.probe(args.url, pick, p, args.q or None)
+                    page_i, index_i = p, pick
                     print(f"[qc-replay] matched on page {p}", flush=True)
                     break
             except Exception:
@@ -157,17 +190,27 @@ def main() -> int:
         if meta is None:
             raise
     title = str(meta.get("title") or "") or link_title
-    if not title:
-        # probe() lacks title on some backends — recover it from the listing
+    if " @ " not in title.split(" - ", 1)[0]:
+        # probe() lacks title on some backends and listing titles can be
+        # degenerate (".") — re-read the listing on the resolved page, then
+        # fall back to parsing team names out of the q slug itself.
         try:
             items = (GV.links(args.url, page_i, args.q or None).get("links") or [])
             if items:
-                title = str(items[min(index_i, len(items) - 1)].get("title") or "")
+                pick = next((i for i, it in enumerate(items)
+                             if " @ " in str(it.get("title") or "")), -1)
+                if pick >= 0:
+                    title = str(items[pick].get("title") or "")
         except Exception:
             pass
     video_url = str(meta.get("video_source") or "")
-    home, away = GV.teams_from_title(title)
     duration = float(meta.get("duration") or 0.0)
+    home, away = GV.teams_from_title(title)
+    if (home, away) == ("HOME", "AWAY") and args.q:
+        slug_teams = GV.teams_from_slug(args.q)
+        if slug_teams:
+            home, away = slug_teams
+            print(f"[qc-replay] teams from q slug: {away}@{home}", flush=True)
     print(f"[qc-replay] {title} home={home} away={away} dur={duration:.0f}s "
           f"video={video_url[:80]}", flush=True)
 
@@ -195,6 +238,19 @@ def main() -> int:
         if nframes < 30:
             reports.append({"window": key, "status": "no_frames", "n_events": 0})
             continue
+
+        stats = _frame_stats(src, nframes)
+        if stats is not None:
+            mean_lum, white_frac = stats
+            if mean_lum < 90 and white_frac < 0.10:
+                _dump_frames(src, work, nframes)
+                reports.append({"window": key, "status": "non_game_footage",
+                                "n_events": 0, "mean_luminance": round(mean_lum, 1),
+                                "white_frac": round(white_frac, 3)})
+                print(f"[qc-replay] {key} non-game footage "
+                      f"(lum={mean_lum:.0f} white={white_frac:.2f}) — skipping render",
+                      flush=True)
+                continue
 
         print(f"[qc-replay] render {key} frames={nframes} ...", flush=True)
         rc, timed_out = run_segment(work, src, home, away, nframes,

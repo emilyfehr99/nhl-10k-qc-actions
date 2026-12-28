@@ -166,6 +166,34 @@ def teams_from_title(title: str) -> tuple[str, str]:
     return abbrev(home_name) or "HOME", abbrev(away_name) or "AWAY"
 
 
+# URL-slug form of each team name, e.g. "montreal-canadiens" -> "MTL".
+# Used when the listing title is degenerate (".", "") but the q slug
+# still encodes both teams in 'Away-Home-...' order.
+_SLUG_TEAMS = {
+    "-".join(name.split()): a for name, a in _TEAMS.items()
+}
+
+
+def teams_from_slug(q: str) -> tuple[str, str] | None:
+    """Extract (home, away) abbrevs from a hockeyreplays URL slug.
+
+    The slug preserves title order: '<away>-<home>-nhl-regular-season-...'.
+    Returns None unless exactly two distinct team slugs are found, so
+    ambiguous slugs fall back to teams_from_title defaults instead of
+    guessing wrong.
+    """
+    hits = []
+    for slug, a in _SLUG_TEAMS.items():
+        m = re.search(r"(?<![a-z0-9])" + re.escape(slug) + r"(?![a-z0-9])", q)
+        if m:
+            hits.append((m.start(), a))
+    if len({a for _, a in hits}) != 2:
+        return None
+    hits.sort()
+    away, home = hits[0][1], hits[1][1]
+    return (home, away) if home != away else None
+
+
 def _get_json(url: str, retries: int = 4) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "nhl-10k-qc"})
     last: Exception | None = None
