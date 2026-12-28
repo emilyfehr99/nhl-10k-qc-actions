@@ -316,15 +316,24 @@ def main() -> int:
 
     out = Path(args.out) if args.out else workdir / "qc_replay_report.json"
     out.parent.mkdir(parents=True, exist_ok=True)
+    # non_game_footage is a successful determination (gate verified there's
+    # nothing to QC), not a pipeline failure — count it as clean so sweeps
+    # over full games don't go red on pregame/intermission windows.
+    clean = sum(1 for r in reports
+                if str(r.get("status", "")).startswith("ok")
+                or r.get("status") == "non_game_footage")
     summary = {
         "title": title, "home": home, "away": away, "video_source": video_url,
         "windows": _windows(args), "reports": reports,
         "ok": sum(1 for r in reports if str(r.get("status", "")).startswith("ok")),
+        "skipped_non_game": sum(1 for r in reports
+                                if r.get("status") == "non_game_footage"),
         "total": len(reports),
     }
     out.write_text(json.dumps(summary, indent=2, default=str))
-    print(f"[qc-replay] DONE ok={summary['ok']}/{summary['total']} -> {out}", flush=True)
-    return 0 if summary["ok"] == summary["total"] else 1
+    print(f"[qc-replay] DONE ok={summary['ok']}/{summary['total']} "
+          f"skipped_non_game={summary['skipped_non_game']} -> {out}", flush=True)
+    return 0 if clean == len(reports) else 1
 
 
 if __name__ == "__main__":
