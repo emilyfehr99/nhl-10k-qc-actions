@@ -596,6 +596,8 @@ def root():
             "/links?url=...&page=N&q=...": "list video pages on a listing/share page (paginated, filterable)",
             "/probe?url=...&index=N&page=N&q=...": "video metadata, no download",
             "/download?url=...&index=N&page=N&q=...&quality=720&start=S&end=E": "download full video or clip [start,end)s",
+            "/download?...&live_only=1": "clip containing only broadcast-hockey live spans (drops intermissions/pregame)",
+            "/live_map?url=...&start=S&end=E": "live/dead interval map without downloading",
         },
     }
 

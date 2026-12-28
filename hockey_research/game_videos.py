@@ -460,11 +460,15 @@ def render_job(
 ) -> Path:
     page, index = parse_job_key(key)
     ensure_api()
+    # live_only drops intermissions/pregame/non-game spans at the API cut —
+    # dead time can never produce events, so it is pure render waste.
+    live_only = os.environ.get("LIVE_ONLY", "1") == "1"
     if video_url:
         # plan-baked resolved URL: no listing lookup, immune to /links flakes
         item_title = title or key
         h, a = (home or "HOME"), (away or "HOME")
-        dl_params = download_query(video_url, quality=quality, start=start, end=end)
+        dl_params = download_query(video_url, quality=quality, start=start,
+                                   end=end, live_only=live_only)
     else:
         body = links(share_url, page, q)
         items = body.get("links") or []
@@ -472,7 +476,8 @@ def render_job(
             raise SystemExit(f"index {index} out of range on page {page} ({len(items)} videos)")
         item_title = str(items[index].get("title") or key)
         h, a = teams_from_title(item_title)
-        dl_params = download_query(share_url, index, quality, start, end, page, q)
+        dl_params = download_query(share_url, index, quality, start, end,
+                                   page, q, live_only=live_only)
     work = Path(os.environ.get("GAME_VIDEO_WORKDIR", f"/tmp/game_videos/{key}"))
     work.mkdir(parents=True, exist_ok=True)
     src = work / "source.mp4"
