@@ -164,6 +164,9 @@ def main() -> int:
     ap.add_argument("--width", type=int, default=int(os.environ.get("QC_WORK_WIDTH", "960")))
     ap.add_argument("--timeout", type=float, default=float(os.environ.get("CLIP_TIMEOUT_SEC", "3600")))
     ap.add_argument("--quality", default="720")
+    ap.add_argument("--live-only", action="store_true",
+                    help="ask the API to cut only broadcast-hockey live spans "
+                         "(drops intermissions/pregame/non-game dead time)")
     ap.add_argument("--workdir", default="/tmp/qc_replay")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
@@ -239,7 +242,8 @@ def main() -> int:
         if not (src.exists() and src.stat().st_size > 50_000):
             print(f"[qc-replay] dl {key} ...", flush=True)
             params = GV.download_query(args.url, index_i, args.quality,
-                                       w0, w1, page_i, args.q or None)
+                                       w0, w1, page_i, args.q or None,
+                                       live_only=args.live_only)
             GV._download(params, src)
         import cv2
         cap = cv2.VideoCapture(str(src))

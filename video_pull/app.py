@@ -441,6 +441,85 @@ def concat_media(paths: list[Path], dest: Path) -> None:
             raise HTTPException(status_code=500, detail=f"ffmpeg concat failed: {proc.stderr[-500:]}")
 
 
+def _frame_game_stats(media_url: str, headers: dict, t: float) -> tuple[float, float] | None:
+    """(luma 0-255, low-saturation-bright fraction) for the frame at t seconds.
+
+    One ffmpeg range request + single-frame decode at 160x90 — cheap enough
+    to sample hundreds of points across a full game.
+    """
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.2f}"]
+    if hdr:
+        cmd += ["-headers", hdr]
+    cmd += ["-i", media_url, "-frames:v", "1", "-vf", "scale=160:90",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return None
+    data = proc.stdout
+    n = 160 * 90
+    if proc.returncode != 0 or len(data) < n * 3:
+        return None
+    lum = 0
+    white = 0
+    for i in range(0, n * 3, 3):
+        r, g, b = data[i], data[i + 1], data[i + 2]
+        lum += (r * 299 + g * 587 + b * 114) // 1000
+        mx = max(r, g, b)
+        mn = min(r, g, b)
+        if mx - mn < 60 and mx > 180:
+            white += 1
+    return lum / n, white / n
+
+
+def live_spans(
+    media_url: str,
+    headers: dict,
+    start: float,
+    end: float,
+    sample_s: float = 20.0,
+    merge_gap: float = 90.0,
+    pad: float = 20.0,
+    workers: int = 8,
+) -> list[list[float]]:
+    """Broadcast-hockey 'live' intervals inside [start, end).
+
+    Samples one frame every ~sample_s seconds via parallel ffmpeg range
+    requests, classifies each as game-like (luma >= 90 and white fraction
+    >= 0.10 — the same rule the QC brightness gate uses), then merges live
+    samples into spans, bridging dead stretches shorter than merge_gap.
+    Intermissions/pregame (minutes of dark or non-ice footage) drop out;
+    brief dark camera dips inside play stay included.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    span = max(1.0, end - start)
+    n = max(1, int(span / sample_s))
+    times = [start + (i + 0.5) * span / n for i in range(n)]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        stats = list(ex.map(lambda t: _frame_game_stats(media_url, headers, t), times))
+    live = [
+        t for t, s in zip(times, stats)
+        if s is not None and s[0] >= 90.0 and s[1] >= 0.10
+    ]
+    if not live:
+        return []
+    groups = [[live[0]]]
+    for t in live[1:]:
+        if t - groups[-1][-1] <= sample_s + merge_gap:
+            groups[-1].append(t)
+        else:
+            groups.append([t])
+    out = []
+    for g in groups:
+        a = max(start, g[0] - pad)
+        b = min(end, g[-1] + pad)
+        if b - a > 5.0:
+            out.append([round(a, 2), round(b, 2)])
+    return out
+
+
 def sibling_parts(page_url: str, source: str, info: dict) -> list[dict]:
     """Clips that form one game, in play order.
 
@@ -558,6 +637,51 @@ def probe(
     }
 
 
+@app.get("/live_map")
+def live_map(
+    url: str = Query(..., description="video page, embed, media URL, or listing page"),
+    index: int = Query(0, description="which link to pick when url is a listing page"),
+    page: int = Query(1, ge=1, description="listing page number"),
+    q: str | None = Query(None, description="case-insensitive text filter on title/URL"),
+    start: float | None = Query(None, ge=0, description="map start seconds (default 0)"),
+    end: float | None = Query(None, description="map end seconds (default EOF)"),
+    sample_s: float = Query(20.0, gt=1.0, description="seconds between luma/ice samples"),
+):
+    """Return the broadcast-hockey 'live' intervals for a video — the same
+    classification /download?live_only=1 uses to cut dead time (intermissions,
+    pregames, studio segments). Multi-part games map each part on its own
+    local timeline; concatenate part durations to recover global time."""
+    page_url, source, info = resolve_target(url, index, page, q)
+    parts = sibling_parts(page_url, source, info)
+    out = []
+    cursor = 0.0
+    g_start = start or 0.0
+    g_end = end if end is not None else float("inf")
+    for p in parts:
+        dur = float(p.get("duration") or info.get("duration") or 0)
+        # intersect requested global [g_start, g_end) with this part's span
+        a = max(0.0, g_start - cursor)
+        b = min(dur, g_end - cursor)
+        intervals = []
+        error = None
+        if b > a:
+            try:
+                media_url, headers = select_media(p["source"], "best")
+                intervals = live_spans(media_url, headers, a, b, sample_s=sample_s)
+            except Exception as exc:
+                error = str(exc)[:200]
+        out.append({
+            "part": p.get("title") or p.get("id"),
+            "offset": cursor,
+            "duration": dur,
+            "range": [round(a, 2), round(b, 2)],
+            "intervals": intervals,
+            **({"error": error} if error else {}),
+        })
+        cursor += dur
+    return {"page_url": page_url, "video_source": source, "parts": out}
+
+
 @app.get("/download")
 def download(
     url: str = Query(..., description="share/listing URL, video page, embed, or media URL"),
@@ -567,6 +691,7 @@ def download(
     quality: str = Query("720", description="max height (e.g. 480, 720) or 'best'"),
     start: float | None = Query(None, ge=0, description="clip start seconds (optional)"),
     end: float | None = Query(None, description="clip end seconds (optional; omit for EOF)"),
+    live_only: bool = Query(False, description="cut only broadcast-hockey 'live' spans (drops intermissions/pregame/non-game footage)"),
 ):
     page_url, source, info = resolve_target(url, index, page, q)
     parts = sibling_parts(page_url, source, info)
@@ -574,7 +699,7 @@ def download(
     out_dir = DOWNLOAD_DIR / safe
     out_dir.mkdir(exist_ok=True)
 
-    if len(parts) <= 1 and start is None and end is None:
+    if len(parts) <= 1 and start is None and end is None and not live_only:
         path = download_video(source, out_dir, quality)
         final = out_dir / f"{safe}-{vid_id}{path.suffix}"
         if path != final:
@@ -584,10 +709,28 @@ def download(
 
     if len(parts) <= 1:
         s = start or 0.0
-        e = end
+        dur = float(info.get("duration") or 0)
+        e = end if end is not None else (dur or None)
         if e is not None and e <= s:
             raise HTTPException(status_code=400, detail="end must be greater than start")
         media_url, headers = select_media(source, quality)
+        if live_only:
+            if not e:
+                raise HTTPException(status_code=400, detail="live_only needs a known duration")
+            spans_live = live_spans(media_url, headers, s, e)
+            if not spans_live:
+                raise HTTPException(status_code=422, detail="no live (game-like) segments in range")
+            name = f"{safe}-{vid_id}-live-{int(s)}-{int(e)}.mp4"
+            out_path = out_dir / name
+            work = out_dir / "live_parts"
+            work.mkdir(exist_ok=True)
+            pieces = []
+            for i, (a, b) in enumerate(spans_live):
+                piece = work / f"live{i}.mp4"
+                cut_clip(media_url, headers, a, b, piece)
+                pieces.append(piece)
+            concat_media(pieces, out_path)
+            return FileResponse(out_path, filename=name, media_type="video/mp4")
         name = f"{safe}-{vid_id}-clip-{int(s)}-{int(e) if e is not None else 'eof'}.mp4"
         out_path = out_dir / name
         cut_clip(media_url, headers, s, e, out_path)
@@ -604,19 +747,36 @@ def download(
         raise HTTPException(status_code=400, detail="clip is outside the video")
     work = out_dir / "parts"
     work.mkdir(exist_ok=True)
+    # (media_url, headers, local_start, local_end) cut jobs in play order
+    jobs: list[tuple[str, dict, float, float]] = []
+    for i, local_s, local_e in spans:
+        if start is None and end is None and not live_only:
+            # full-part download path handled below via download_video
+            jobs.append(("", {}, local_s, local_e))
+            continue
+        media_url, headers = select_media(parts[i]["source"], quality)
+        if live_only:
+            subs = live_spans(media_url, headers, local_s, local_e)
+            for a, b in subs:
+                jobs.append((media_url, headers, a, b))
+        else:
+            jobs.append((media_url, headers, local_s, local_e))
+    if live_only and not jobs:
+        raise HTTPException(status_code=422, detail="no live (game-like) segments in range")
     pieces = []
-    for n, (i, local_s, local_e) in enumerate(spans):
+    for n, (media_url, headers, local_s, local_e) in enumerate(jobs):
         piece = work / f"part{n}.mp4"
-        if start is None and end is None:
-            got = download_video(parts[i]["source"], work / f"full{n}", quality)
+        if not media_url:
+            got = download_video(parts[spans[n][0]]["source"], work / f"full{n}", quality)
             if got.resolve() != piece.resolve():
                 shutil.copy(got, piece)
         else:
-            media_url, headers = select_media(parts[i]["source"], quality)
             cut_clip(media_url, headers, local_s, local_e, piece)
         pieces.append(piece)
-    if start is None and end is None:
+    if start is None and end is None and not live_only:
         name = f"{safe}-{vid_id}.mp4"
+    elif live_only:
+        name = f"{safe}-{vid_id}-live-{int(s)}-{int(e) if e is not None else 'eof'}.mp4"
     else:
         name = f"{safe}-{vid_id}-clip-{int(s)}-{int(e) if e is not None else 'eof'}.mp4"
     out_path = out_dir / name

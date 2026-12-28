@@ -136,6 +136,7 @@ def download_query(
     end: float | None = None,
     page: int = 1,
     q: str | None = None,
+    live_only: bool = False,
 ) -> dict[str, str]:
     """Query params for GET /download. A resolved video URL needs no index/page/q."""
     params = {"url": url, "quality": str(quality)}
@@ -149,6 +150,8 @@ def download_query(
         params["start"] = _num(start)
     if end is not None:
         params["end"] = _num(end)
+    if live_only:
+        params["live_only"] = "1"
     return params
 
 

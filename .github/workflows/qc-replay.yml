@@ -46,6 +46,10 @@ on:
         description: "QC_ADJUDICATE=1: LLM-adjudicate borderline events via local ollama"
         required: false
         default: "0"
+      live_only:
+        description: "live_only=1: API cuts only broadcast-hockey live spans (drops intermissions/pregame)"
+        required: false
+        default: "1"
 
 concurrency:
   group: qc-replay-${{ github.ref }}-${{ inputs.url }}-${{ inputs.q }}-${{ inputs.index }}-${{ inputs.from }}-${{ inputs.start }}
@@ -123,6 +127,7 @@ jobs:
             --out qc_replay_report.json)
           if [ -n "${{ inputs.q }}" ]; then args+=(--q "${{ inputs.q }}"); fi
           if [ -n "${{ inputs.start }}" ]; then args+=(--start "${{ inputs.start }}" --end "${{ inputs.end }}"); fi
+          if [ "${{ inputs.live_only || '1' }}" = "1" ]; then args+=(--live-only); fi
           "${args[@]}"
 
       - name: Upload QC artifacts
