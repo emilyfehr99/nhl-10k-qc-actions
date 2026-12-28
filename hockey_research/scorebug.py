@@ -105,28 +105,34 @@ def _read_score(ocr, roi: np.ndarray, r) -> tuple[int, float] | None:
     return int(txt), got[1]
 
 
-def locate(ocr, fr: np.ndarray, home: str, away: str) -> dict | None:
-    """Find the bug: team abbrevs (score cell to their right), else logo bugs where the two
-    largest digit glyphs next to a period marker are the scores, away listed first."""
+def locate(ocr, fr: np.ndarray, home: str, away: str) -> list[dict]:
+    """Candidate bug locations, best-first — one per screen band (top, then
+    bottom). Broadcasts can carry two bugs (scorebug top, ticker bottom) and
+    celebration overlays occlude only one of them, so returning a single loc
+    loses the score exactly when it flips. Per band the priority is: team
+    abbrevs (score cell right of the name), then the shots-row logo bug
+    (digit cell left of each SHOTS label, away first), then the generic
+    two-largest-digits logo bug."""
     H = fr.shape[0]
     hn, an = _names(home), _names(away)
+    cands: list[dict] = []
     for y0, y1 in ((0, int(0.25 * H)), (int(0.78 * H), H)):
         res, _ = ocr(fr[y0:y1])
         if not res:
             continue
         toks = [(box, str(txt).strip().upper(), float(cf)) for box, txt, cf in res]
-        loc: dict = {"y0": y0, "y1": y1}
+        base: dict = {"y0": y0, "y1": y1}
         hb = next(((b, t, _team_in_tok(t, hn)) for b, t, _ in toks if _team_in_tok(t, hn)), None)
         ab = next(((b, t, _team_in_tok(t, an)) for b, t, _ in toks if _team_in_tok(t, an)), None)
         ck = next((b for b, t, c in toks if c >= 0.80 and _clock_secs(t) is not None), None)
         if ck is not None:
-            loc["clock"] = _rect(ck)
+            base["clock"] = _rect(ck)
+        band: list[dict] = []
         if hb is not None and ab is not None:
+            loc = dict(base)
             loc.update(home=_score_cell(*hb), away=_score_cell(*ab),
                        anchor=_rect(hb[0]), anchor_ok=hn)
-            return loc
-        if hb is not None or ab is not None:
-            continue  # abbrev bug with an unreadable partner row: never guess from other digits
+            band.append(loc)
         per = next((b for b, t, _ in toks if PERIOD_RE.match(t)), None)
         shot_rows = [_rect(b) for b, t, _ in toks if any(k in t.replace(" ", "") for k in ("SHOT", "SOG", "GOAL", "OTS"))]
         # Shots-row bug (e.g. UTA@NSH): no abbrevs, logos flank "SHOTS <n>"
@@ -141,26 +147,25 @@ def locate(ocr, fr: np.ndarray, home: str, away: str) -> dict | None:
                 return (sx0 - 3.4 * hh, sy0 - 0.4 * hh, sx0 - 0.15 * hh, sy1 + 1.1 * hh)
             ca, ch = _left_cell(ax0, ay0, ay1), _left_cell(hx0, hy0, hy1)
             if _read_score(ocr, fr[y0:y1], ca) and _read_score(ocr, fr[y0:y1], ch):
+                loc = dict(base)
                 loc.update(away=ca, home=ch, anchor=_rect(per), anchor_ok=None)
-                if ck is not None:
-                    loc["clock"] = _rect(ck)
-                return loc
+                band.append(loc)
         on_shot_row = lambda r: any(abs(0.5 * (r[1] + r[3]) - 0.5 * (q[1] + q[3])) < 0.6 * (q[3] - q[1]) for q in shot_rows)  # noqa: E731
         digs = [(_rect(b), t) for b, t, c in toks if t.isdigit() and len(t) <= 2 and c >= 0.8 and not on_shot_row(_rect(b))]
-        if per is None or len(digs) < 2:
-            continue
-        hmax = max(r[3] - r[1] for r, _ in digs)
-        big = [r for r, _ in digs if (r[3] - r[1]) >= 0.80 * hmax]
-        if len(big) != 2:
-            continue
-        r1, r2 = big
-        hh = 0.5 * ((r1[3] - r1[1]) + (r2[3] - r2[1]))
-        same_row = abs(0.5 * (r1[1] + r1[3]) - 0.5 * (r2[1] + r2[3])) < 0.5 * hh
-        first, second = sorted(big, key=(lambda r: r[0]) if same_row else (lambda r: r[1]))
-        widen = lambda r: (0.5 * (r[0] + r[2]) - 0.8 * hh, r[1], 0.5 * (r[0] + r[2]) + 0.8 * hh, r[3])  # noqa: E731
-        loc.update(away=widen(first), home=widen(second), anchor=_rect(per), anchor_ok=None)
-        return loc
-    return None
+        if per is not None and len(digs) >= 2:
+            hmax = max(r[3] - r[1] for r, _ in digs)
+            big = [r for r, _ in digs if (r[3] - r[1]) >= 0.80 * hmax]
+            if len(big) == 2:
+                r1, r2 = big
+                hh = 0.5 * ((r1[3] - r1[1]) + (r2[3] - r2[1]))
+                same_row = abs(0.5 * (r1[1] + r1[3]) - 0.5 * (r2[1] + r2[3])) < 0.5 * hh
+                first, second = sorted(big, key=(lambda r: r[0]) if same_row else (lambda r: r[1]))
+                widen = lambda r: (0.5 * (r[0] + r[2]) - 0.8 * hh, r[1], 0.5 * (r[0] + r[2]) + 0.8 * hh, r[3])  # noqa: E731
+                loc = dict(base)
+                loc.update(away=widen(first), home=widen(second), anchor=_rect(per), anchor_ok=None)
+                band.append(loc)
+        cands.extend(band)
+    return cands
 
 
 def read_frame(ocr, fr: np.ndarray, loc: dict) -> dict:
@@ -193,7 +198,8 @@ def read_series(video: str, start: int, end: int, home: str, away: str, every_s:
     cap.set(cv2.CAP_PROP_POS_FRAMES, int(start))
     ocr = _ocr()
     rows = []
-    loc, last_locate_t = None, -1e9
+    locs: list[dict] = []
+    last_locate_t = -1e9
     f = int(start)
     while f < int(end):
         if (f - start) % step == 0:
@@ -201,13 +207,24 @@ def read_series(video: str, start: int, end: int, home: str, away: str, every_s:
             if not ok:
                 break
             t = f / fps
-            r = read_frame(ocr, fr, loc) if loc else None
+            r = None
+            hit = -1
+            for i, loc in enumerate(locs):
+                r = read_frame(ocr, fr, loc)
+                if r and (r["home"] or r["away"]):
+                    hit = i
+                    break
+            if hit > 0:
+                locs.insert(0, locs.pop(hit))  # promote the readable bug
             if not (r and (r["home"] or r["away"])) and t - last_locate_t >= relocate_s:
                 last_locate_t = t
                 new = locate(ocr, fr, home, away)
                 if new:
-                    loc = new
-                    r = read_frame(ocr, fr, loc)
+                    locs = new
+                    for loc in locs:
+                        r = read_frame(ocr, fr, loc)
+                        if r and (r["home"] or r["away"]):
+                            break
             if r and (r["home"] or r["away"]):
                 rows.append({
                     "frame": f, "t": f / fps,
