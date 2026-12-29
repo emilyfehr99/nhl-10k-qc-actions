@@ -180,15 +180,20 @@ def main() -> int:
     except Exception as e:
         # The listing shifts as new games are added — a q-pinned game can
         # drift to a later page. Scan a few pages for a match before failing.
+        # Upstream (listing or ok.ru embed probe) flakes happen too, so each
+        # page attempt is logged and the whole scan retries once.
         print(f"[qc-replay] probe p{page_i} failed ({type(e).__name__}); scanning pages", flush=True)
         meta = None
-        for p in range(1, 5):
-            if p == page_i:
-                continue
-            try:
-                body = GV.links(args.url, p, args.q or None)
-                items = body.get("links") or []
-                if items:
+        for attempt in range(2):
+            for p in range(1, 7):
+                if p == page_i and attempt == 0:
+                    continue
+                try:
+                    body = GV.links(args.url, p, args.q or None)
+                    items = body.get("links") or []
+                    if not items:
+                        print(f"[qc-replay] page {p}: no q matches", flush=True)
+                        continue
                     # q filters server-side, but pick the item with a real
                     # 'Away @ Home' title in case the listing has dupes
                     pick = next((i for i, it in enumerate(items)
@@ -198,8 +203,13 @@ def main() -> int:
                     page_i, index_i = p, pick
                     print(f"[qc-replay] matched on page {p}", flush=True)
                     break
-            except Exception:
-                continue
+                except Exception as ex:
+                    print(f"[qc-replay] page {p} attempt {attempt}: {type(ex).__name__}", flush=True)
+                    continue
+            if meta is not None:
+                break
+            if attempt == 0:
+                time.sleep(10)
         if meta is None:
             raise
     title = str(meta.get("title") or "") or link_title
