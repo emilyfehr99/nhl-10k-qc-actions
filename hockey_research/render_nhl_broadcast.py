@@ -1242,6 +1242,49 @@ def main() -> None:
                         f_bounds = (700.0, 12000.0)
                         _fb("cut_transfer_failed", shot=s_idx, len=L_shot)
 
+            # Same-angle replay path: replay/alternate camera angles often
+            # reuse a position seen earlier in the game. When player-match
+            # transfer fails, refine recent calibrated priors directly against
+            # this shot's line/circle/board masks — the manifold association
+            # is geometric, so a wrong-angle prior fails to associate and is
+            # rejected by the residual + validate gates.
+            if H_init_shot is None and s_idx > 0:
+                # Probe up to two frames per shot — edges can be transitional
+                probe_idxs = sorted({0, L_shot // 2})
+                tried = 0
+                for back in range(sa - 1, max(-1, sa - 1800), -1):
+                    H_try = H_i2f_map.get(f_indices[back])
+                    if H_try is None:
+                        continue
+                    tried += 1
+                    if tried > 12:
+                        break
+                    H0 = resid = n_man = None
+                    for pi in probe_idxs:
+                        pref = RINK.refine_homography_from_prior(
+                            np.array(H_try, dtype=np.float64),
+                            s_masks.get(pi) or {}, (fh, fw),
+                            kickplate_uv=s_kicks[pi],
+                        )
+                        if pref is None:
+                            continue
+                        H0, resid, n_man = pref
+                        if np.isfinite(resid) and resid <= 3.0 and \
+                                RINK.validate_homography(H0, (fh, fw)):
+                            break
+                        H0 = None
+                    if H0 is None:
+                        continue
+                    print(f"SHOT {s_idx} MASK-PRIOR: seeded from frame {back} "
+                          f"resid={resid:.2f} n={n_man}")
+                    _fb("mask_prior_seed", shot=s_idx, len=L_shot,
+                        resid=round(float(resid), 3), n_man=int(n_man))
+                    H_init_shot = [H0] + [None] * (L_shot - 1)
+                    anchor_pts_t0 = []
+                    init_tripod = shot0_tripod
+                    f_bounds = (2500.0, 18000.0)
+                    break
+
             H_ba, res_ba, meta = RINK.solve_shot_ptz_bundle_adjustment(
                 s_grays, s_kicks, s_masks, s_feats,
                 exclude_boxes_list=s_boxes, H_init_list=H_init_shot,
