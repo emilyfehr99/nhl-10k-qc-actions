@@ -230,13 +230,23 @@ def ydl_opts(**extra) -> dict:
     return opts
 
 
-def probe_video(url: str) -> dict | None:
-    """Run yt-dlp metadata extraction on a URL. Returns None if not a video."""
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts(skip_download=True)) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception:
-        return None
+def probe_video(url: str, retries: int = 3) -> dict | None:
+    """Run yt-dlp metadata extraction on a URL. Returns None if not a video.
+
+    ok.ru (and peers) rate-limit/throttle datacenter IPs intermittently —
+    a single extract_info failure must not become a hard 404, so retry
+    with backoff before giving up.
+    """
+    info = None
+    for attempt in range(retries):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts(skip_download=True)) as ydl:
+                info = ydl.extract_info(url, download=False)
+            break
+        except Exception as exc:
+            print(f"[probe_video] attempt {attempt + 1}/{retries} failed for {url[:80]}: {exc}", flush=True)
+            if attempt + 1 < retries:
+                time.sleep(5 * (attempt + 1))
     if not info:
         return None
     formats = [
@@ -348,8 +358,16 @@ def download_video(video_url: str, out_dir: Path, quality: str) -> Path:
 def select_media(video_url: str, quality: str) -> tuple[str, dict]:
     """Pick a direct media URL for ffmpeg clipping: prefer HLS, height <= quality."""
     opts = ydl_opts(skip_download=True)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(video_url, download=False)
+    info = None
+    for attempt in range(3):
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(video_url, download=False)
+            break
+        except Exception as exc:
+            print(f"[select_media] attempt {attempt + 1}/3 failed: {exc}", flush=True)
+            if attempt + 1 < 3:
+                time.sleep(5 * (attempt + 1))
     if not info:
         raise HTTPException(status_code=404, detail="No video info")
     formats = [f for f in (info.get("formats") or []) if f.get("url")]
