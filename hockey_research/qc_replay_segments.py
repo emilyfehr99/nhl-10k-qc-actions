@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -148,6 +149,22 @@ def _dump_frames(src: Path, work: Path, nframes: int, n: int = 6) -> Path | None
         return None
 
 
+_DIRECT_VIDEO_RE = re.compile(
+    r"(dailymotion\.com|ok\.ru|rutube\.ru|vk\.com/video|streamable\.com|"
+    r"dood|filemoon|voe\.|mixdrop|streamtape|player\.html\?video=|\.(mp4|m3u8)(\?|$))",
+    re.I,
+)
+
+
+def _is_direct_video_url(url: str) -> bool:
+    return bool(_DIRECT_VIDEO_RE.search(url or ""))
+
+
+def _write_report(out: Path, payload: dict) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2, default=str))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=os.environ.get("VIDEO_PULL_URL", GV.SHARE))
@@ -167,89 +184,144 @@ def main() -> int:
     ap.add_argument("--live-only", action="store_true",
                     help="ask the API to cut only broadcast-hockey live spans "
                          "(drops intermissions/pregame/non-game dead time)")
+    ap.add_argument("--source-file", default="",
+                    help="local pre-staged MP4 file (skips video_pull API and ok.ru completely)")
+    ap.add_argument("--home", default="", help="home team abbrev (used with --source-file)")
+    ap.add_argument("--away", default="", help="away team abbrev (used with --source-file)")
+    ap.add_argument("--title", default="", help="optional display title (used with --source-file)")
+    ap.add_argument("--window-label", default="",
+                    help="optional window label like 0-300 (used with --source-file)")
     ap.add_argument("--workdir", default="/tmp/qc_replay")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
-    GV.ensure_api()
-    page_i = int(args.page)
-    index_i = int(args.index)
-    link_title = ""
-    try:
-        meta = GV.probe(args.url, index_i, page_i, args.q or None)
-    except Exception as e:
-        # The listing shifts as new games are added — a q-pinned game can
-        # drift to a later page. Scan a few pages for a match before failing.
-        # Upstream (listing or ok.ru embed probe) flakes happen too, so each
-        # page attempt is logged and the whole scan retries once.
-        print(f"[qc-replay] probe p{page_i} failed ({type(e).__name__}); scanning pages", flush=True)
-        meta = None
-        for attempt in range(2):
-            for p in range(1, 7):
-                if p == page_i and attempt == 0:
-                    continue
-                try:
-                    body = GV.links(args.url, p, args.q or None)
-                    items = body.get("links") or []
-                    if not items:
-                        print(f"[qc-replay] page {p}: no q matches", flush=True)
-                        continue
-                    # q filters server-side, but pick the item with a real
-                    # 'Away @ Home' title in case the listing has dupes
-                    pick = next((i for i, it in enumerate(items)
-                                 if " @ " in str(it.get("title") or "")), 0)
-                    link_title = str(items[pick].get("title") or "")
-                    meta = GV.probe(args.url, pick, p, args.q or None)
-                    page_i, index_i = p, pick
-                    print(f"[qc-replay] matched on page {p}", flush=True)
-                    break
-                except Exception as ex:
-                    print(f"[qc-replay] page {p} attempt {attempt}: {type(ex).__name__}", flush=True)
-                    continue
-            if meta is not None:
-                break
-            if attempt == 0:
-                time.sleep(10)
-        if meta is None:
-            raise
-    title = str(meta.get("title") or "") or link_title
-    if " @ " not in title.split(" - ", 1)[0]:
-        # probe() lacks title on some backends and listing titles can be
-        # degenerate (".") — re-read the listing on the resolved page, then
-        # fall back to parsing team names out of the q slug itself.
+    out = Path(args.out) if args.out else Path(args.workdir) / "qc_replay_report.json"
+    if args.source_file:
+        src_path = Path(args.source_file)
+        if not src_path.is_file():
+            _write_report(out, {
+                "status": "missing_source_file", "error": f"not found: {src_path}",
+                "ok": 0, "skipped_non_game": 0, "total": 0, "reports": [],
+            })
+            print(f"[qc-replay] FAIL --source-file not found: {src_path}", flush=True)
+            return 1
+        title = args.title or src_path.stem
+        video_url = str(src_path)
+        home = (args.home or "HOME").upper()
+        away = (args.away or "AWAY").upper()
+        import cv2
+        _cap = cv2.VideoCapture(str(src_path))
+        _fps = float(_cap.get(cv2.CAP_PROP_FPS) or 60.0)
+        _nf = int(_cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        _cap.release()
+        duration = (_nf / _fps) if _fps > 0 else 0.0
+        # Derive window start/end from label (e.g. "300-600") or filename stem if present.
+        w_start, w_end = 0.0, duration
+        m_win = re.search(r"(\d+)[_-](\d+)", args.window_label or src_path.stem)
+        if m_win:
+            w_start, w_end = float(m_win.group(1)), float(m_win.group(2))
+        windows = [(w_start, w_end)]
+        local_src: Path | None = src_path
+        print(f"[qc-replay] local source={src_path} home={home} away={away} "
+              f"dur={duration:.0f}s window={w_start:.0f}-{w_end:.0f}", flush=True)
+    else:
+        local_src = None
+        GV.ensure_api()
+        page_i = int(args.page)
+        index_i = int(args.index)
+        link_title = ""
         try:
-            items = (GV.links(args.url, page_i, args.q or None).get("links") or [])
-            if items:
-                pick = next((i for i, it in enumerate(items)
-                             if " @ " in str(it.get("title") or "")), -1)
-                if pick >= 0:
-                    title = str(items[pick].get("title") or "")
-        except Exception:
-            pass
-    video_url = str(meta.get("video_source") or "")
-    duration = float(meta.get("duration") or 0.0)
-    home, away = GV.teams_from_title(title)
-    if (home, away) == ("HOME", "AWAY") and args.q:
-        slug_teams = GV.teams_from_slug(args.q)
-        if slug_teams:
-            home, away = slug_teams
-            print(f"[qc-replay] teams from q slug: {away}@{home}", flush=True)
-    print(f"[qc-replay] {title} home={home} away={away} dur={duration:.0f}s "
-          f"video={video_url[:80]}", flush=True)
+            meta = GV.probe(args.url, index_i, page_i, args.q or None,
+                            retries=2, timeout=60.0)
+        except Exception as e:
+            if _is_direct_video_url(args.url):
+                _write_report(out, {
+                    "url": args.url, "status": "probe_fail",
+                    "error": f"{type(e).__name__}: {e}",
+                    "ok": 0, "skipped_non_game": 0, "total": 0, "reports": [],
+                })
+                print(f"[qc-replay] FAIL direct video probe failed: {type(e).__name__}: {e}",
+                      flush=True)
+                return 1
+            # The listing shifts as new games are added — a q-pinned game can
+            # drift to a later page. Scan a few pages for a match before failing.
+            # Use retries=1 per page so a bad upstream doesn't multiply into an hour hang.
+            print(f"[qc-replay] probe p{page_i} failed ({type(e).__name__}); scanning pages", flush=True)
+            meta = None
+            for attempt in range(2):
+                for p in range(1, 7):
+                    if p == page_i and attempt == 0:
+                        continue
+                    try:
+                        body = GV.links(args.url, p, args.q or None,
+                                        retries=1, timeout=45.0)
+                        items = body.get("links") or []
+                        if not items:
+                            print(f"[qc-replay] page {p}: no q matches", flush=True)
+                            continue
+                        # q filters server-side, but pick the item with a real
+                        # 'Away @ Home' title in case the listing has dupes
+                        pick = next((i for i, it in enumerate(items)
+                                     if " @ " in str(it.get("title") or "")), 0)
+                        link_title = str(items[pick].get("title") or "")
+                        meta = GV.probe(args.url, pick, p, args.q or None,
+                                        retries=1, timeout=45.0)
+                        page_i, index_i = p, pick
+                        print(f"[qc-replay] matched on page {p}", flush=True)
+                        break
+                    except Exception as ex:
+                        print(f"[qc-replay] page {p} attempt {attempt}: {type(ex).__name__}", flush=True)
+                        continue
+                if meta is not None:
+                    break
+                if attempt == 0:
+                    time.sleep(5)
+            if meta is None:
+                _write_report(out, {
+                    "url": args.url, "q": args.q, "status": "probe_fail",
+                    "error": f"{type(e).__name__}: {e}",
+                    "ok": 0, "skipped_non_game": 0, "total": 0, "reports": [],
+                })
+                raise
+        title = str(meta.get("title") or "") or link_title
+        if " @ " not in title.split(" - ", 1)[0]:
+            # probe() lacks title on some backends and listing titles can be
+            # degenerate (".") — re-read the listing on the resolved page, then
+            # fall back to parsing team names out of the q slug itself.
+            try:
+                items = (GV.links(args.url, page_i, args.q or None).get("links") or [])
+                if items:
+                    pick = next((i for i, it in enumerate(items)
+                                 if " @ " in str(it.get("title") or "")), -1)
+                    if pick >= 0:
+                        title = str(items[pick].get("title") or "")
+            except Exception:
+                pass
+        video_url = str(meta.get("video_source") or "")
+        duration = float(meta.get("duration") or 0.0)
+        home, away = GV.teams_from_title(title)
+        if (home, away) == ("HOME", "AWAY") and args.q:
+            slug_teams = GV.teams_from_slug(args.q)
+            if slug_teams:
+                home, away = slug_teams
+                print(f"[qc-replay] teams from q slug: {away}@{home}", flush=True)
+        print(f"[qc-replay] {title} home={home} away={away} dur={duration:.0f}s "
+              f"video={video_url[:80]}", flush=True)
+        windows = _windows(args)
 
     workdir = Path(args.workdir)
     reports = []
-    for w0, w1 in _windows(args):
-        if duration and w1 > duration:
+    for w0, w1 in windows:
+        if duration and w1 > duration and local_src is None:
             w1 = duration
-        if w1 - w0 < 30:
+        if w1 - w0 < 30 and local_src is None:
             print(f"[qc-replay] skip {w0:.0f}-{w1:.0f}: <30s", flush=True)
             continue
-        key = f"{int(w0)}-{int(w1)}"
+        key = args.window_label or f"{int(w0)}-{int(w1)}"
         work = workdir / key
         work.mkdir(parents=True, exist_ok=True)
-        src = work / "source.mp4"
-        if not (src.exists() and src.stat().st_size > 50_000):
+        src = local_src if local_src is not None else work / "source.mp4"
+        if local_src is None and not (src.exists() and src.stat().st_size > 50_000):
             print(f"[qc-replay] dl {key} ...", flush=True)
             params = GV.download_query(args.url, index_i, args.quality,
                                        w0, w1, page_i, args.q or None,
@@ -338,7 +410,7 @@ def main() -> int:
                 or r.get("status") == "non_game_footage")
     summary = {
         "title": title, "home": home, "away": away, "video_source": video_url,
-        "windows": _windows(args), "reports": reports,
+        "windows": windows, "reports": reports,
         "ok": sum(1 for r in reports if str(r.get("status", "")).startswith("ok")),
         "skipped_non_game": sum(1 for r in reports
                                 if r.get("status") == "non_game_footage"),

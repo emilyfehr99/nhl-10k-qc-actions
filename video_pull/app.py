@@ -230,24 +230,31 @@ def ydl_opts(**extra) -> dict:
     return opts
 
 
-def probe_video(url: str, retries: int = 3) -> dict | None:
+def probe_video(url: str, retries: int = 2) -> dict | None:
     """Run yt-dlp metadata extraction on a URL. Returns None if not a video.
 
     ok.ru (and peers) rate-limit/throttle datacenter IPs intermittently —
     a single extract_info failure must not become a hard 404, so retry
-    with backoff before giving up.
+    with backoff and surface upstream failures as 502 for known video hosts.
     """
     info = None
+    last_exc: Exception | None = None
     for attempt in range(retries):
         try:
             with yt_dlp.YoutubeDL(ydl_opts(skip_download=True)) as ydl:
                 info = ydl.extract_info(url, download=False)
             break
         except Exception as exc:
+            last_exc = exc
             print(f"[probe_video] attempt {attempt + 1}/{retries} failed for {url[:80]}: {exc}", flush=True)
             if attempt + 1 < retries:
-                time.sleep(5 * (attempt + 1))
+                time.sleep(3 * (attempt + 1))
     if not info:
+        if last_exc is not None and _VIDEO_HOST_RE.search(url):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Upstream video extract failed for {url}: {last_exc}",
+            )
         return None
     formats = [
         {

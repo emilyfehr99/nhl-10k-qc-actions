@@ -197,24 +197,34 @@ def teams_from_slug(q: str) -> tuple[str, str] | None:
     return (home, away) if home != away else None
 
 
-def _get_json(url: str, retries: int = 4) -> dict:
+def _get_json(url: str, retries: int = 3, timeout: float = 60.0) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "nhl-10k-qc"})
     last: Exception | None = None
     for attempt in range(retries):
         try:
-            with urllib.request.urlopen(req, timeout=90) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            # 4xx (except 429) are deterministic — don't waste retries on 404/400.
+            if 400 <= e.code < 500 and e.code != 429:
+                raise
+            last = e
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
         except Exception as e:  # transient upstream 502/timeout — back off and retry
             last = e
-            time.sleep(2 * (attempt + 1))
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
     raise last if last else RuntimeError(f"GET {url} failed")
 
 
-def links(share_url: str, page: int = 1, q: str | None = None) -> dict:
+def links(share_url: str, page: int = 1, q: str | None = None,
+          retries: int = 3, timeout: float = 60.0) -> dict:
     params = {"url": share_url, "page": str(int(page))}
     if q:
         params["q"] = q
-    return _get_json(f"{api_base()}/links?{urllib.parse.urlencode(params)}")
+    return _get_json(f"{api_base()}/links?{urllib.parse.urlencode(params)}",
+                     retries=retries, timeout=timeout)
 
 
 def _api_up(base: str) -> bool:
@@ -279,11 +289,13 @@ def fetch_jobs(share_url: str, page: str, q: str | None) -> list[dict]:
     return jobs
 
 
-def probe(share_url: str, index: int, page: int, q: str | None) -> dict:
+def probe(share_url: str, index: int, page: int, q: str | None,
+          retries: int = 3, timeout: float = 60.0) -> dict:
     params = {"url": share_url, "index": str(int(index)), "page": str(int(page))}
     if q:
         params["q"] = q
-    return _get_json(f"{api_base()}/probe?{urllib.parse.urlencode(params)}")
+    return _get_json(f"{api_base()}/probe?{urllib.parse.urlencode(params)}",
+                     retries=retries, timeout=timeout)
 
 
 def build_plan(

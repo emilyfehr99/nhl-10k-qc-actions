@@ -37,9 +37,12 @@ EVENT_FIELDS = [
 
 SYSTEM_PROMPT = """You are an expert NHL video-analytics reviewer verifying output from an
 automated computer-vision event detector. The detector labels on-ice events
-from player/puck tracking data (positions in rink feet, x=0 own goal behind
-net to x=200 far goal; y=-25 to +25 boards). Events can be wrong: mislabeled
-types, wrong outcomes, duplicated or physically implausible calls.
+from player/puck tracking data in centered NHL rink feet:
+- x ranges from -100 to +100 (goal lines at x=-89 and x=+89; net mouth |y|<=4.3)
+- blue lines at x=-25 and x=+25 (neutral zone is |x|<=25)
+- faceoff dots at x=±69, y=±22; boards at y=-42.5 to +42.5
+Events can be wrong: mislabeled types, wrong outcomes, duplicated or physically
+implausible calls.
 
 For each event you receive its fields plus the neighboring events in the
 same play sequence. Judge whether the label is consistent with the geometry
@@ -93,26 +96,19 @@ def event_line(idx: int, r: dict) -> str:
 
 
 def context_for(rows: list[dict], positions: dict[int, int]) -> str:
-    """Render batch with 2 neighbors of context before/after each event."""
-    lines = []
-    n = len(rows)
-    for i, r in enumerate(rows):
-        lines.append(event_line(i, r))
-        # neighbors in the same game only
-        for j in (i - 2, i - 1, i + 1, i + 2):
-            if 0 <= j < n and rows[j].get("game_id") == r.get("game_id"):
-                pass  # neighbors already appear as their own [j] lines in batch
-    return "\n".join(lines)
+    """Render batch lines in chronological order (neighbors appear inline)."""
+    return "\n".join(event_line(i, r) for i, r in enumerate(rows))
 
 
-def call_api(prompt: str, model: str, max_tokens: int = 8192) -> str:
+def call_api(prompt: str, model: str, max_tokens: int = 8192,
+             system: str | None = None) -> str:
     import anthropic
 
     client = anthropic.Anthropic()
     msg = client.messages.create(
         model=model,
         max_tokens=max_tokens,
-        system=SYSTEM_PROMPT,
+        system=SYSTEM_PROMPT if system is None else system,
         messages=[{"role": "user", "content": prompt}],
     )
     return "".join(b.text for b in msg.content if b.type == "text")
@@ -218,15 +214,21 @@ def call_openai_compatible(prompt: str, backend: str, model: str,
     return _chat_completions(url, token, model, messages, max_tokens=max_tokens)
 
 
-def call_github(prompt: str, model: str, max_tokens: int = 8192) -> str:
+def call_github(prompt: str, model: str, max_tokens: int = 8192,
+                system: str | None = None) -> str:
     """GitHub Models chat-completions endpoint (OpenAI-compatible, free tier)."""
-    return call_openai_compatible(prompt, "github", model, system=SYSTEM_PROMPT,
-                                  max_tokens=max_tokens)
+    return call_openai_compatible(
+        prompt, "github", model,
+        system=SYSTEM_PROMPT if system is None else system,
+        max_tokens=max_tokens,
+    )
 
 
-def call_cli(prompt: str) -> str:
+def call_cli(prompt: str, system: str | None = None) -> str:
+    sys_prompt = SYSTEM_PROMPT if system is None else system
+    full_prompt = f"{sys_prompt}\n\n{prompt}" if sys_prompt else prompt
     proc = subprocess.run(
-        ["claude", "-p", prompt],
+        ["claude", "-p", full_prompt],
         input="",
         capture_output=True,
         text=True,
@@ -238,10 +240,20 @@ def call_cli(prompt: str) -> str:
 
 
 def extract_json_array(text: str) -> list[dict]:
-    m = re.search(r"\[.*\]", text, re.DOTALL)
-    if not m:
-        raise ValueError("no JSON array in response")
-    return json.loads(m.group(0))
+    dec = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("[", pos)
+        if idx < 0:
+            break
+        try:
+            obj, _ = dec.raw_decode(text, idx)
+            if isinstance(obj, list):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
+    raise ValueError("no JSON array in response")
 
 
 def call_backend(prompt: str, backend: str, model: str, system: str | None = None) -> str:
@@ -249,14 +261,14 @@ def call_backend(prompt: str, backend: str, model: str, system: str | None = Non
     (or "" for none) when calling from other layers like game_intel."""
     sys_prompt = SYSTEM_PROMPT if system is None else system
     if backend == "api":
-        return call_api(prompt, model)
+        return call_api(prompt, model, system=sys_prompt)
     if backend == "ollama":
         return call_ollama(prompt, model, system=sys_prompt)
     if backend == "cli":
-        return call_cli(prompt)
+        return call_cli(prompt, system=sys_prompt)
     if backend in OPENAI_COMPAT_PROVIDERS:
         return call_openai_compatible(prompt, backend, model, system=sys_prompt)
-    return call_cli(prompt)
+    return call_cli(prompt, system=sys_prompt)
 
 
 def verify_batch(rows: list[dict], backend: str, model: str) -> list[dict]:

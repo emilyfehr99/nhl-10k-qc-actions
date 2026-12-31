@@ -1,0 +1,182 @@
+name: QC period matrix (GitHub Release chunks)
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag containing pre-split *.mp4 period chunks (no ok.ru hits)"
+        required: true
+        default: "test-period-v1"
+      home:
+        description: "Home team abbrev (e.g. MIN)"
+        required: true
+        default: "MIN"
+      away:
+        description: "Away team abbrev (e.g. MTL)"
+        required: true
+        default: "MTL"
+      stride:
+        description: "QC_STRIDE source stride (60fps source: 6=10fps, 10=6fps)"
+        required: false
+        default: "6"
+      adjudicate:
+        description: "QC_ADJUDICATE=1: LLM-adjudicate borderline events via local ollama"
+        required: false
+        default: "0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      assets: ${{ steps.list.outputs.assets }}
+    steps:
+      - name: Discover MP4 chunks on release
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=$(gh release view "${{ inputs.release_tag }}" \
+            -R "${{ github.repository }}" \
+            --json assets \
+            --jq '[.assets[].name | select(endswith(".mp4"))] | sort')
+          echo "discovered: $assets"
+          if [ "$assets" = "[]" ]; then
+            echo "::error::No .mp4 assets found on release ${{ inputs.release_tag }}"
+            exit 1
+          fi
+          echo "assets=$assets" >> "$GITHUB_OUTPUT"
+
+  chunk:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        asset: ${{ fromJson(needs.plan.outputs.assets) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install deps (CPU torch)
+        run: |
+          pip install -U pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install ultralytics opencv-python-headless pandas pillow numpy six scipy tqdm pyyaml requests rapidocr-onnxruntime
+
+      - name: Fetch weights from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download weights-v2 -R "${{ github.repository }}" -p '*.zip' -D /tmp/wrel
+          z=$(ls /tmp/wrel/*.zip | head -1)
+          unzip -qo "$z" -d /tmp/nhl_unz
+          if [ -d /tmp/nhl_unz/nhl_weights_bundle ]; then
+            cp -a /tmp/nhl_unz/nhl_weights_bundle/. .
+          else
+            cp -a /tmp/nhl_unz/. .
+          fi
+          git checkout -- hockey_research || true
+          gh release download cvfh-ft -R "${{ github.repository }}" -p cvfh_segmentation.pt -D yolo_ultralytics --clobber && echo 'CVFH: self-trained (cvfh-ft)' || echo 'CVFH: base weights'
+          test -f yolo_ultralytics/HockeyAI_model_weight.pt
+          test -f yolo_ultralytics/cvfh_segmentation.pt
+          test -f yolo_ultralytics/puck_det_v1.pt
+
+      - name: Fetch chunk MP4 from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/chunk_in
+          gh release download "${{ inputs.release_tag }}" \
+            -R "${{ github.repository }}" \
+            -p "${{ matrix.asset }}" \
+            -D /tmp/chunk_in
+
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Install Ollama (borderline-event adjudication)
+        if: inputs.adjudicate == '1'
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          (OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve > /tmp/ollama.log 2>&1 &)
+          sleep 3
+          ollama pull qwen3:1.7b
+
+      - name: Run QC on chunk
+        env:
+          HOCKEY_ROOT: ${{ github.workspace }}
+          HOCKEY_WEIGHTS_DIR: ${{ github.workspace }}
+          QC_STRIDE: ${{ inputs.stride || '6' }}
+          QC_ADJUDICATE: ${{ inputs.adjudicate || '0' }}
+          QC_ADJUDICATE_BACKEND: ollama
+          QC_ADJUDICATE_MODEL: qwen3:1.7b
+          CLIP_TIMEOUT_SEC: "5400"
+        run: |
+          set -euo pipefail
+          stem="${{ matrix.asset }}"
+          stem="${stem%.mp4}"
+          python -u -m hockey_research.qc_replay_segments \
+            --source-file "/tmp/chunk_in/${{ matrix.asset }}" \
+            --home "${{ inputs.home }}" \
+            --away "${{ inputs.away }}" \
+            --window-label "$stem" \
+            --stride "${{ inputs.stride || '6' }}" \
+            --workdir /tmp/qc_replay \
+            --out "out/${stem}/qc_replay_report.json"
+          cp -a "/tmp/qc_replay/${stem}/." "out/${stem}/" || true
+
+      - name: Upload chunk artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: period-chunk-${{ matrix.asset }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
+
+  aggregate:
+    needs: chunk
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install pandas
+        run: pip install -q pandas numpy
+
+      - name: Download all chunk artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: period-chunk-*
+          path: chunks_root
+          merge-multiple: true
+
+      - name: Aggregate period metrics
+        run: |
+          set -euo pipefail
+          python -u -m hockey_research.qc_replay_aggregate chunks_root \
+            --out game_metrics.json \
+            --events-out game_events.csv
+
+      - name: Upload aggregated period report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: period-qc-aggregate
+          path: |
+            game_metrics.json
+            game_events.csv
+          if-no-files-found: warn
+          retention-days: 14

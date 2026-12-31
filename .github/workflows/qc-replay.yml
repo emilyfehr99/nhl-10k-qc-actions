@@ -137,6 +137,7 @@ jobs:
           name: qc-replay-report
           path: |
             qc_replay_report.json
+            /tmp/video_pull_api.log
             /tmp/qc_replay/*/events.csv
             /tmp/qc_replay/*/analytics.json
             /tmp/qc_replay/*/qc_flags.json

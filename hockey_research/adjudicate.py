@@ -112,6 +112,18 @@ Rules:
   uncalibrated/replay footage — judge them on the trajectory evidence alone."""
 
 
+# Fixed event vocabulary (must match SYSTEM_PROMPT and events.py).
+VALID_EVENTS = frozenset(_PRIORITY.keys()) - {"__missed_shot__", "__missed_zone__"}
+
+
+def _load_cve():
+    try:
+        from hockey_research import claude_verify_events as CVE
+    except ImportError:
+        import claude_verify_events as CVE
+    return CVE
+
+
 def _meta(ev_row: pd.Series) -> str:
     return str(ev_row.get("meta", "") or "")
 
@@ -297,13 +309,22 @@ def find_missed_candidates(ev: pd.DataFrame, pk: pd.DataFrame, max_n: int = 4) -
     # --- missed zone events: blue-line crossings (x=±25) ---
     for i in range(1, n):
         x0, x1 = xx[i - 1], xx[i]
-        if (x0 - 25.0) * (x1 - 25.0) < 0 or (x0 + 25.0) * (x1 + 25.0) < 0:
-            # interpolate crossing time/position
-            f = abs(25.0 - x0) / max(abs(x1 - x0), 1e-6) if abs(x1 - x0) > 1e-6 else 0.5
-            tc = tt[i - 1] + f * (tt[i] - tt[i - 1])
+        dt_z = tt[i] - tt[i - 1]
+        if dt_z <= 1e-3:
+            continue
+        if math.hypot(x1 - x0, yy[i] - yy[i - 1]) / dt_z * 0.6818 > TELEPORT_MPH:
+            continue
+        line_x = None
+        if (x0 < 25.0 <= x1) or (x1 < 25.0 <= x0):
+            line_x = 25.0
+        elif (x0 < -25.0 <= x1) or (x1 < -25.0 <= x0):
+            line_x = -25.0
+        if line_x is not None:
+            f = abs(line_x - x0) / max(abs(x1 - x0), 1e-6) if abs(x1 - x0) > 1e-6 else 0.5
+            tc = tt[i - 1] + f * dt_z
             yc = yy[i - 1] + f * (yy[i] - yy[i - 1])
-            xc = 25.0 if x0 < 25.0 <= x1 or x1 < 25.0 <= x0 else -25.0
-            # only count crossings into offensive half with reasonable y (not behind net x-wise impossible anyway)
+            xc = line_x
+            # only count crossings within the rink width
             if abs(yc) > 45.0:
                 continue
             if not _covered(zone_t, tc):
@@ -466,9 +487,7 @@ def _nearest_ev_idx(ev: pd.DataFrame, t: float) -> int:
 
 
 def _extract_json(text: str) -> list[dict]:
-    import claude_verify_events as CVE
-
-    return CVE.extract_json_array(text)
+    return _load_cve().extract_json_array(text)
 
 
 def adjudicate_events(
@@ -480,7 +499,7 @@ def adjudicate_events(
     max_n: int = MAX_CANDIDATES,
 ) -> tuple[pd.DataFrame, dict]:
     """Run borderline adjudication; returns (possibly-modified events, report)."""
-    import claude_verify_events as CVE
+    CVE = _load_cve()
 
     backend = backend or os.environ.get("QC_ADJUDICATE_BACKEND", "ollama")
     model = model or os.environ.get("QC_ADJUDICATE_MODEL", "qwen3:1.7b")
@@ -506,12 +525,12 @@ def adjudicate_events(
         batch = cands[b0:b0 + BATCH_SIZE]
         batch_pos = {n: b0 + n for n in range(len(batch))}
         try:
-            if backend == "ollama":
-                text = CVE.call_ollama(build_prompt(batch, ev, pl, pk), model, system=SYSTEM_PROMPT)
-            elif backend == "github":
-                text = CVE.call_github(build_prompt(batch, ev, pl, pk), model)
-            else:
-                text = CVE.call_backend(build_prompt(batch, ev, pl, pk), backend, model, system=SYSTEM_PROMPT)
+            text = CVE.call_backend(
+                build_prompt(batch, ev, pl, pk),
+                backend,
+                model,
+                system=SYSTEM_PROMPT,
+            )
             report["n_calls"] += 1
             arr = _extract_json(text)
             for v in arr:
@@ -551,6 +570,10 @@ def adjudicate_events(
                 # an LLM-proposed goal has no trajectory evidence to verify.
                 if new_ev == "GOAL":
                     entry["note"] = (note + " | rejected: GOAL adds not allowed").strip(" |")
+                    report["applied"].append(entry)
+                    continue
+                if new_ev not in VALID_EVENTS:
+                    entry["note"] = (note + f" | rejected: unknown event {new_ev!r}").strip(" |")
                     report["applied"].append(entry)
                     continue
                 # Dedupe: don't add an event type already logged within 1.0s.
@@ -599,6 +622,10 @@ def adjudicate_events(
             report["n_drop"] += 1
         elif verdict == "reclassify" and conf >= MIN_RECLASSIFY_CONF:
             new_ev = str(v.get("event") or orig.get("event") or "")
+            if new_ev not in VALID_EVENTS:
+                entry["note"] = (note + f" | rejected: unknown event {new_ev!r}").strip(" |")
+                report["applied"].append(entry)
+                continue
             new_sub = str(v.get("subtype") or orig.get("subtype") or "")
             new_tm = str(v.get("team") or orig.get("team") or "")
             if new_tm not in ("HOME", "AWAY"):

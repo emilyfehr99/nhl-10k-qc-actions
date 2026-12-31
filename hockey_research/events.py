@@ -1050,7 +1050,7 @@ def detect_events(
                     if not has_vel:
                         v_disp_fps = math.hypot(vx_p, vy_p)
             # Reject Viterbi coast/teleport blue-line hops (Crosby OT: 95mph DUMP_IN from 6-frame gap)
-            teleport_bl = (not same_seg) or (step_spd > 72.0) or (dt_step >= 0.09 and abs(x1 - x0) > 12.0 and step_spd > 48.0)
+            teleport_bl = (not same_seg) or (step_spd > 135.0) or (dt_step > 0.25 and abs(x1 - x0) > 25.0)
             zone_valid = (
                 z0 != z1 and z_next == z1
                 and 1e-4 < dt_step <= 0.40 and step_spd <= 72.0
@@ -1233,18 +1233,18 @@ def detect_events(
                 shot_vx, shot_vy, shot_spd = svx, svy, sspd
 
         # Reject anything already behind the goal line (|x0| >= 88.5)
-        # Also reject teleport-step "shots" (Crosby OT: NZ coast y≈22 → jump → fake POINT_SHOT 74mph)
-        frame_gap = int(f1) - int(f0)
+        # Also reject teleport-step "shots" (Crosby OT: NZ coast y≈22 → jump → fake POINT_SHOT 74mph).
+        # Use time-based dt_step (not raw frame_gap) so QC_STRIDE=4/6/8/10 don't disable shots.
         step_d = math.hypot(x1 - x0, y1 - y0)
         sc0 = float(pk["score"].iloc[i - 1]) if "score" in pk.columns else 1.0
         sc1 = float(pk["score"].iloc[i]) if "score" in pk.columns else 1.0
         coast_teleport = (min(sc0, sc1) <= 0.55 and step_d >= 6.0 and shot_spd >= 40.0)
         shot_teleport = (
             (not same_seg)
-            or frame_gap > 2
-            or (dt_step >= 0.07 and step_d > 7.0 and shot_spd > 45.0)
+            or dt_step > 0.22
+            or shot_spd > 195.0
             or coast_teleport
-            or abs(y0) > 20.0  # boards/NZ coast latch — not a release point
+            or abs(y0) > 32.0  # boards/glass latch — allow outer circles (dots at y=±22) & point
         )
         if (not shot_teleport) and abs(x0) < 88.5 and shot_spd >= 45.0 and (last_shot is None or (t0 - last_shot["t"]) >= 0.50):
             for gx in (-89.0, 89.0):
@@ -1684,32 +1684,29 @@ def detect_events(
                     j = int(np.argmin(dd))
                     if float(dd[j]) <= 18.0:
                         rec_tid, rec_d = int(tm_sk.iloc[j]["track_id"]), float(dd[j])
+                # A board-release pass requires an actual teammate receiver — otherwise a
+                # single skater carrying along the boards spams S04->BOARD every ~1s.
+                if rec_tid < 0:
+                    continue
                 a_lab = _pass_endpoint_label(players, int(prev_br["tid"]))
-                b_lab = _pass_endpoint_label(players, int(rec_tid)) if rec_tid >= 0 else "BOARD"
+                b_lab = _pass_endpoint_label(players, int(rec_tid))
                 if a_lab == b_lab:
                     b_lab = f"{b_lab}b"
                 emit(
                     f1, t1, "BOARD_PASS", f"{a_lab}->{b_lab}", tm_br,
-                    rec_tid if rec_tid >= 0 else int(prev_br["tid"]),
+                    rec_tid,
                     x1, y1, f"len={tr_br:.0f}ft,board_release",
                     x_start=float(prev_br["x"]), y_start=float(prev_br["y"]), x_end=x1, y_end=y1,
                 )
                 last_pass = {
-                    "t": t1, "to_tid": rec_tid if rec_tid >= 0 else int(prev_br["tid"]),
+                    "t": t1, "to_tid": rec_tid,
                     "team": tm_br, "ev": "BOARD_PASS",
                     "x0": float(prev_br["x"]), "y0": float(prev_br["y"]), "x1": x1, "y1": y1,
                 }
-                # Advance touch to board-release puck so the next receive isn't a 50ft ghost pass
-                if rec_tid >= 0 and rec_d <= 10.0:
-                    last_touch_by_team[tm_br] = {
-                        "tid": rec_tid, "team": tm_br, "t": t1, "x": x1, "y": y1,
-                        "seg": int(seg_id[i]), "d": rec_d,
-                    }
-                else:
-                    last_touch_by_team[tm_br] = {
-                        "tid": int(prev_br["tid"]), "team": tm_br, "t": t1, "x": x1, "y": y1,
-                        "seg": int(seg_id[i]), "d": float(d_passer),
-                    }
+                last_touch_by_team[tm_br] = {
+                    "tid": rec_tid, "team": tm_br, "t": t1, "x": x1, "y": y1,
+                    "seg": int(seg_id[i]), "d": rec_d,
+                }
                 break
 
         # --- TOUCH-TO-TOUCH PASSES & POSSESSION / STRICT UNCONTESTED TURNOVERS ---
