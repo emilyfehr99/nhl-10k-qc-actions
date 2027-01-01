@@ -149,6 +149,8 @@ def classify_puck(pose: CameraPose | None, x: float, y: float, z: float | None =
     """Visibility of a puck whose centre is at (x, y) on the ice (or at height z)."""
     if pose is None or not np.isfinite([x, y]).all():
         return {"visibility": UNKNOWN, "surface": None, "near_side": None}
+    if _signed_outside_rink(float(x), float(y)) > 0.05:
+        return {"visibility": UNKNOWN, "surface": "outside", "near_side": None}
     zc = PUCK_HALF_H_FT if z is None else float(z)
     centre = classify_point(pose, (x, y, zc))
     # Which boards are "near" is the side the camera sits on, not a fixed rink edge.
@@ -182,7 +184,8 @@ def first_surface(pose: CameraPose | None, uv: tuple[float, float], max_ft: floa
     for i in range(1, n + 1):
         p = pose.C + d * (i * step)
         hit = _in_board_solid(p)
-        if hit:
+        # Glass is transparent. Keep marching so a visible puck is classified by the ice or dasher behind it.
+        if hit == "dasher":
             return {"surface": hit, "xyz": [float(p[0]), float(p[1]), float(p[2])]}
         if prev[2] > 0.0 >= p[2]:
             t = prev[2] / (prev[2] - p[2] + 1e-12)
@@ -259,9 +262,53 @@ def recover_pose_from_homography(H_i2f: np.ndarray, frame_hw: tuple[int, int]) -
     f = float(fs2[int(np.argmin([ortho_err(float(x)) for x in fs2]))])
     if ortho_err(f) > 0.08:
         return None
+
+    def _decompose(f_try: float):
+        Kinv_try = np.array([[1.0 / f_try, 0.0, -cx / f_try], [0.0, 1.0 / f_try, -cy / f_try], [0.0, 0.0, 1.0]])
+        return Kinv_try @ H
+
+    # Refine focal length by ice-point reprojection. Orthogonality alone leaves several pixels of error.
+    Hi = np.linalg.inv(np.asarray(H_i2f, dtype=np.float64))
+    probe = ((0.0, 0.0), (25.0, 10.0), (-40.0, -15.0), (0.0, 30.0))
+
+    def _reproj_med(f_try: float) -> float:
+        A_try = _decompose(f_try)
+        best_e = 1e9
+        for sign in (1.0, -1.0):
+            lam = sign / max(np.linalg.norm(A_try[:, 0]), 1e-12)
+            r1 = A_try[:, 0] * lam
+            r2 = A_try[:, 1] * lam
+            r2 = r2 - np.dot(r1, r2) * r1
+            n2 = np.linalg.norm(r2)
+            if n2 < 1e-9:
+                continue
+            r2 = r2 / n2
+            r1 = r1 / max(np.linalg.norm(r1), 1e-12)
+            Rm = np.column_stack([r1, r2, np.cross(r1, r2)])
+            Cm = -Rm.T @ (A_try[:, 2] * lam)
+            if Cm[2] <= 4.0:
+                continue
+            if float((Rm @ (np.zeros(3) - Cm))[2]) < 0.0:
+                Rm = np.diag([-1.0, -1.0, -1.0]) @ Rm
+            errs = []
+            for x, y in probe:
+                cam = Rm @ (np.array([x, y, 0.0]) - Cm)
+                if cam[2] <= 1e-6:
+                    errs.append(1e6)
+                    continue
+                uv = np.array([f_try * cam[0] / cam[2] + cx, f_try * cam[1] / cam[2] + cy])
+                q = Hi @ np.array([x, y, 1.0])
+                errs.append(1e6 if abs(q[2]) < 1e-12 else float(np.linalg.norm(uv - q[:2] / q[2])))
+            best_e = min(best_e, float(np.median(errs)))
+        return best_e
+
+    f_grid = np.geomspace(f / 1.15, f * 1.15, 17)
+    f = float(f_grid[int(np.argmin([_reproj_med(float(x)) for x in f_grid]))])
     Kinv = np.array([[1.0 / f, 0.0, -cx / f], [0.0, 1.0 / f, -cy / f], [0.0, 0.0, 1.0]])
     A = Kinv @ H
     # Two sign choices for the scale; keep the one with the camera above the ice.
+    # The recovered rotation can face backward; flip it so ice points have positive depth,
+    # then require the pose to reproject the homography. A pose that cannot reproject is unused.
     best = None
     for sign in (1.0, -1.0):
         lam = sign / max(np.linalg.norm(A[:, 0]), 1e-12)
@@ -275,15 +322,30 @@ def recover_pose_from_homography(H_i2f: np.ndarray, frame_hw: tuple[int, int]) -
         r1 = r1 / max(np.linalg.norm(r1), 1e-12)
         r3 = np.cross(r1, r2)
         R = np.column_stack([r1, r2, r3])
-        if np.linalg.det(R) < 0:
-            R[:, 2] *= -1
         t = A[:, 2] * lam
         C = -R.T @ t
-        if C[2] > 4.0 and abs(C[0]) < 180 and abs(C[1]) < 220:
-            best = CameraPose(C=C.astype(np.float64), R=R.astype(np.float64), f=f, cx=cx, cy=cy,
-                              source="homography_zhang",
-                              assumptions=("square_pixels", "principal_point_at_centre", "zero_skew", "ice_Z0"))
-            break
+        if not (C[2] > 4.0 and abs(C[0]) < 180 and abs(C[1]) < 220):
+            continue
+        if float((R @ (np.array([0.0, 0.0, 0.0]) - C))[2]) < 0.0:
+            R = np.diag([-1.0, -1.0, -1.0]) @ R
+        errs = []
+        for x, y in ((0.0, 0.0), (25.0, 10.0), (-40.0, -15.0), (0.0, 30.0)):
+            cam = R @ (np.array([x, y, 0.0]) - C)
+            if cam[2] <= 1e-6:
+                errs.append(1e9)
+                continue
+            uv = np.array([f * cam[0] / cam[2] + cx, f * cam[1] / cam[2] + cy])
+            q = Hi @ np.array([x, y, 1.0])
+            if abs(q[2]) < 1e-12:
+                errs.append(1e9)
+                continue
+            errs.append(float(np.linalg.norm(uv - q[:2] / q[2])))
+        if float(np.median(errs)) > 8.0:
+            continue
+        best = CameraPose(C=C.astype(np.float64), R=R.astype(np.float64), f=f, cx=cx, cy=cy,
+                          source="homography_zhang",
+                          assumptions=("square_pixels", "principal_point_at_centre", "zero_skew", "ice_Z0"))
+        break
     return best
 
 

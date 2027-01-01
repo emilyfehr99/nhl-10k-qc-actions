@@ -61,6 +61,15 @@ def test_pose_recovery_matches_ptz_camera():
     assert pose is not None and pose.source == "homography_zhang"
     assert abs(pose.C[1] - 110.0) < 4.0 and abs(pose.C[2] - 38.0) < 3.0
     assert "principal_point_at_centre" in pose.assumptions
+    # Recovered pose must look at the ice and reproject it, not only recover a camera centre.
+    uv = pose.project([[0.0, 0.0, 0.0], [20.0, 10.0, 0.0]])
+    Hi = np.linalg.inv(H)
+    for p, got in zip(((0.0, 0.0), (20.0, 10.0)), uv):
+        q = Hi @ np.array([p[0], p[1], 1.0])
+        q = q[:2] / q[2]
+        assert np.linalg.norm(got - q) < 2.0
+    hit = V.first_surface(pose, (float(uv[0][0]), float(uv[0][1])))
+    assert hit["surface"] == "ice"
 
 
 def test_calib_record_marks_cuts_and_invalid_frames():
@@ -85,3 +94,11 @@ def test_pixel_on_near_dasher_is_not_ice():
     assert np.isfinite(uv).all()
     hit = V.first_surface(pose, (float(uv[0]), float(uv[1])))
     assert hit["surface"] == "dasher"
+
+
+def test_ray_through_near_glass_still_reaches_visible_ice():
+    pose = _pose(110.0, 38.0)
+    uv = pose.project([[0.0, 20.0, 0.0]])[0]
+    hit = V.first_surface(pose, (float(uv[0]), float(uv[1])))
+    assert hit["surface"] == "ice"
+    assert abs(hit["xyz"][1] - 20.0) < 0.4
