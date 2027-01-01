@@ -37,6 +37,7 @@ import rink_tracker as RT  # noqa: E402
 import puck_crop as PCROP  # noqa: E402
 import scorebug as SB  # noqa: E402
 import rink_visibility as RV  # noqa: E402
+import puck_board as PBORD  # noqa: E402
 import systems as SYS  # noqa: E402
 
 # Fallback telemetry: every rescue path records what fired, where, and how much
@@ -1551,6 +1552,7 @@ def main() -> None:
                     next_diff_map[k] = cv2.absdiff(grays[k], wn)
 
             cand_rows = []
+            pose_cache: dict[int, object] = {}
             shot_fidx = [f_indices[k] for k in range(sa, sb)]
             # Scale NMS radius with FOV (tighter on zoom where puck is larger in px)
             nms_r = 28.0 if is_zoom else 22.0
@@ -1560,6 +1562,11 @@ def main() -> None:
                 for px, py, sc, tag, n_agree in _cluster_puck_dets(raw_puck_dets.get(k, []), radius_px=nms_r):
                     x_ft, y_ft = np.nan, np.nan
                     if H_cur is not None:
+                        if fidx not in pose_cache:
+                            pose_cache[fidx] = RV.pose_for_frame(H_cur, (fh, fw))
+                        pose_px = pose_cache[fidx]
+                        if pose_px is not None and RV.first_surface(pose_px, (px, py))["surface"] == "dasher":
+                            continue  # pixel is the opaque board, not the ice; do not map it through the ice homography
                         pt = RINK.image_to_feet(H_cur, np.array([[px, py]]))[0]
                         if not EV._in_rink_bounds(pt[0], pt[1], margin=-0.3):
                             continue
@@ -1797,7 +1804,13 @@ def main() -> None:
         )
         # Light sanitize: keep belief fills (score=0.60) but still kill true teleports
         pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
-        if len(pk_df) != pk_before or "puck_mode" in pk_df.columns:
+        if len(pk_df):
+            pk_df, board_hyps = PBORD.annotate_board_track(
+                pk_df, H_i2f_map, (fh, fw), players=pl_df if len(pl_df) else None, fps=float(fps_in),
+            )
+            (cache / "puck_hypotheses.json").write_text(json.dumps(board_hyps))
+            print(f"BOARD_TRACK states={pk_df['vis_state'].value_counts().to_dict()} hyp_frames={len(board_hyps)}", flush=True)
+        if len(pk_df) != pk_before or "puck_mode" in pk_df.columns or "vis_state" in pk_df.columns:
             pk_df.to_csv(cache / "pucks.csv", index=False)
 
     # Run audited micro-event detector on live main-broadcast play (suppress true close-up replay).
@@ -2070,7 +2083,12 @@ def main() -> None:
                 res_map=res_map,
             )
             pk_df = EV.sanitize_puck_tracks(pk_df, pl_df if len(pl_df) else None)
-            if len(pk_df) != pk_before or "puck_mode" in pk_df.columns:
+            if len(pk_df):
+                pk_df, board_hyps = PBORD.annotate_board_track(
+                    pk_df, H_i2f_map, (fh, fw), players=pl_df if len(pl_df) else None, fps=float(fps_in),
+                )
+                (cache / "puck_hypotheses.json").write_text(json.dumps(board_hyps))
+            if len(pk_df) != pk_before or "puck_mode" in pk_df.columns or "vis_state" in pk_df.columns:
                 pk_df.to_csv(cache / "pucks.csv", index=False)
                 _fb("blade_refine", stage="post_sticks", before=pk_before, after=len(pk_df))
                 if not (args.reuse_cache and (cache / "events.csv").exists() and (cache / "events.csv").stat().st_size > 40):

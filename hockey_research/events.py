@@ -881,6 +881,13 @@ def detect_events(
         return pd.DataFrame(events)
 
     raw_obs = _raw_observed(pucks, min_score=0.12)
+    # Board-occlusion rows carry no ice coordinate on purpose; drop them from the geometric track
+    # so a predicted path cannot complete a pass, shot, turnover or possession change.
+    if "vis_state" in pucks.columns:
+        blocked = pucks["vis_state"].astype(str).isin(
+            ["OCCLUDED_NEAR_BOARD", "OCCLUDED_FAR_BOARD", "TEMPORARILY_UNLOCALIZABLE"]
+        )
+        pucks = pucks.loc[~blocked].copy()
     pk = _clean_puck_track(pucks, min_score=0.12, players=players)
     if len(pk) < 3:
         return pd.DataFrame(events)
