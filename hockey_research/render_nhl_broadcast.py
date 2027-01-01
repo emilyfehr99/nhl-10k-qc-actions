@@ -279,6 +279,7 @@ def _calib_frame_records(f_indices, shots, H_map, res_map, h_method, ba_pose, fr
         pose_src = None
         pose_c = None
         ptz = ba_pose.get(s_idx)
+        pose = None
         if H is not None and ptz and ptz.get("pan") and (k - shots[s_idx][0]) < len(ptz["pan"]):
             i = k - shots[s_idx][0]
             pose = RV.pose_from_ptz(ptz["tripod"], ptz["pan"][i], ptz["tilt"][i], ptz["log_f"][i], frame_hw, RINK)
@@ -300,6 +301,13 @@ def _calib_frame_records(f_indices, shots, H_map, res_map, h_method, ba_pose, fr
             c1 = RINK.image_to_feet(H, np.array([[0.5 * w, 0.55 * h]]))[0]
             if np.isfinite(c0).all() and np.isfinite(c1).all():
                 motion = round(float(np.hypot(c1[0] - c0[0], c1[1] - c0[1])), 3)
+        landmarks = None
+        if ptz:
+            landmarks = {
+                "n_line_corr": ptz.get("n_line_corr"),
+                "n_circle_corr": ptz.get("n_circle_corr"),
+                "n_board_corr": ptz.get("n_board_corr"),
+            }
         out[str(f)] = {
             "valid": H is not None,
             "method": h_method.get(f, "none"),
@@ -309,10 +317,74 @@ def _calib_frame_records(f_indices, shots, H_map, res_map, h_method, ba_pose, fr
             "camera_xyz": pose_c,
             "camera_motion_ft": motion,
             "cut": f in cut_frames,
+            "landmarks": landmarks,
+            "pan": None if not (pose_src == "ptz_ba" and ptz) else round(float(ptz["pan"][k - shots[s_idx][0]]), 5),
+            "tilt": None if not (pose_src == "ptz_ba" and ptz) else round(float(ptz["tilt"][k - shots[s_idx][0]]), 5),
+            "focal_px": None if not (pose_src == "ptz_ba" and ptz) else round(float(np.exp(ptz["log_f"][k - shots[s_idx][0]])), 1),
+            "pose_assumptions": (
+                ["fixed_tripod", "square_pixels", "principal_point_at_centre"]
+                if pose_src == "ptz_ba"
+                else (["square_pixels", "principal_point_at_centre", "zero_skew", "ice_Z0"] if pose_src else None)
+            ),
         }
         if H is not None:
             prev_H = H
     return out
+
+
+def _poses_for_frames(f_indices, shots, H_map, ba_pose, frame_hw) -> dict:
+    """Per-frame camera pose. PTZ-BA when that shot solved; otherwise Zhang recovery from H."""
+    shot_of = {}
+    for s_idx, (sa, sb) in enumerate(shots):
+        for k in range(sa, sb):
+            shot_of[k] = s_idx
+    out = {}
+    for k, f in enumerate(f_indices):
+        H = H_map.get(f)
+        s_idx = shot_of.get(k, -1)
+        ptz = (ba_pose or {}).get(s_idx)
+        pose = None
+        if H is not None and ptz and ptz.get("pan") and (k - shots[s_idx][0]) < len(ptz["pan"]):
+            i = k - shots[s_idx][0]
+            try:
+                pose = RV.pose_from_ptz(ptz["tripod"], ptz["pan"][i], ptz["tilt"][i], ptz["log_f"][i], frame_hw, RINK)
+            except Exception:
+                pose = None
+        if pose is None and H is not None:
+            pose = RV.recover_pose_from_homography(np.asarray(H, float), frame_hw)
+        out[int(f)] = pose
+    return out
+
+
+def _write_visibility_artifacts(cache, shots, f_indices, pose_map, frame_hw) -> None:
+    """One image occlusion mask and rink visibility grid per camera shot."""
+    payload = {}
+    summary = {}
+    for s_idx, (sa, sb) in enumerate(shots):
+        pose = None
+        for k in range(sa, min(sb, len(f_indices))):
+            pose = pose_map.get(int(f_indices[k]))
+            if pose is not None:
+                break
+        mask = RV.occlusion_mask(pose, frame_hw, stride=16)
+        grid = RV.rink_visibility_grid(pose, step_ft=4.0)
+        payload[f"mask_{s_idx}"] = mask
+        payload[f"grid_{s_idx}"] = np.array(
+            [[ {"VISIBLE": 1, "PARTIALLY_OCCLUDED": 2, "FULLY_OCCLUDED": 3}.get(v, 0) for v in row] for row in grid["visibility"]],
+            dtype=np.uint8,
+        )
+        vis = grid["visibility"]
+        n = int(np.sum(vis != RV.UNKNOWN))
+        summary[str(s_idx)] = {
+            "pose": None if pose is None else pose.source,
+            "known_cells": n,
+            "full_cells": int(np.sum(vis == RV.FULL)),
+            "partial_cells": int(np.sum(vis == RV.PARTIAL)),
+            "visible_cells": int(np.sum(vis == RV.VISIBLE)),
+            "mask_dasher_frac": float(np.mean(mask == 2)),
+        }
+    np.savez_compressed(cache / "visibility.npz", **payload)
+    (cache / "visibility.json").write_text(json.dumps(summary))
 
 
 def _of_chain_H(
@@ -801,6 +873,8 @@ def main() -> None:
         shots = [tuple(x) for x in meta_j["shots"]]
         H_i2f_map = {int(f): (npz[f"H_{f}"] if f"H_{f}" in npz else None) for f in f_indices}
         res_map = {int(k): v for k, v in meta_j["res_map"].items()}
+        ba_pose = {}
+        pose_map = _poses_for_frames(f_indices, shots, H_i2f_map, ba_pose, (fh, fw))
         print(f"LOADED CACHE from {cache}")
     else:
         dev = "cuda:0" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -1519,6 +1593,8 @@ def main() -> None:
                 frames=dict(methods),
             )
 
+        pose_map = _poses_for_frames(f_indices, shots, H_i2f_map, ba_pose, (fh, fw))
+
         # Viterbi puck tracker
         puck_dfs = []
         for s_idx, (sa, sb) in enumerate(shots):
@@ -1563,13 +1639,15 @@ def main() -> None:
                     x_ft, y_ft = np.nan, np.nan
                     if H_cur is not None:
                         if fidx not in pose_cache:
-                            pose_cache[fidx] = RV.pose_for_frame(H_cur, (fh, fw))
+                            pose_cache[fidx] = (pose_map or {}).get(fidx) or RV.pose_for_frame(H_cur, (fh, fw))
                         pose_px = pose_cache[fidx]
                         if pose_px is not None and RV.first_surface(pose_px, (px, py))["surface"] == "dasher":
                             continue  # pixel is the opaque board, not the ice; do not map it through the ice homography
                         pt = RINK.image_to_feet(H_cur, np.array([[px, py]]))[0]
                         if not EV._in_rink_bounds(pt[0], pt[1], margin=-0.3):
                             continue
+                        if pose_px is not None and RV.classify_puck(pose_px, float(pt[0]), float(pt[1]))["visibility"] == RV.FULL:
+                            continue  # mapped ice point is behind the dasher; the pixel is not a visible puck
                         x_ft, y_ft = float(pt[0]), float(pt[1])
                     u_sc = _score_puck_candidate(
                         grays[k], prev_diff_map.get(k), next_diff_map.get(k),
@@ -1644,6 +1722,7 @@ def main() -> None:
             "calib": {"frames": len(f_indices), "calibrated": n_cal},
             "calib_frames": calib_frames,
         }))
+        _write_visibility_artifacts(cache, shots, f_indices, pose_map, (fh, fw))
 
     # Ensure timestamp column on pucks
     if "t" not in pk_df.columns:
@@ -1807,6 +1886,7 @@ def main() -> None:
         if len(pk_df):
             pk_df, board_hyps = PBORD.annotate_board_track(
                 pk_df, H_i2f_map, (fh, fw), players=pl_df if len(pl_df) else None, fps=float(fps_in),
+                poses=pose_map,
             )
             (cache / "puck_hypotheses.json").write_text(json.dumps(board_hyps))
             print(f"BOARD_TRACK states={pk_df['vis_state'].value_counts().to_dict()} hyp_frames={len(board_hyps)}", flush=True)
@@ -2086,6 +2166,7 @@ def main() -> None:
             if len(pk_df):
                 pk_df, board_hyps = PBORD.annotate_board_track(
                     pk_df, H_i2f_map, (fh, fw), players=pl_df if len(pl_df) else None, fps=float(fps_in),
+                    poses=pose_map,
                 )
                 (cache / "puck_hypotheses.json").write_text(json.dumps(board_hyps))
             if len(pk_df) != pk_before or "puck_mode" in pk_df.columns or "vis_state" in pk_df.columns:

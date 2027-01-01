@@ -31,13 +31,69 @@ RESTITUTION = 0.55
 MAX_GAP_S = 1.6
 
 
-def _pose_map(H_map, frame_hw, calib_frames: dict | None):
-    poses = {}
+def _pose_map(H_map, frame_hw, poses: dict | None = None):
+    out = {}
     for f, H in (H_map or {}).items():
+        if poses and int(f) in poses and poses[int(f)] is not None:
+            out[int(f)] = poses[int(f)]
+            continue
         if H is None:
             continue
-        poses[int(f)] = RV.pose_for_frame(H, frame_hw)
-    return poses
+        out[int(f)] = RV.pose_for_frame(H, frame_hw)
+    return out
+
+
+def _coast_xy(last: dict, t: float) -> tuple[float, float, float, float]:
+    """Coast with a side-board reflection. Returns x, y, vx, vy. Not an observation."""
+    x = last["x"] + last["vx"] * t
+    y = last["y"] + last["vy"] * t
+    vx, vy = last["vx"], last["vy"]
+    if abs(y) > BOARD_Y - 0.2 and abs(last["y"]) <= BOARD_Y:
+        y = math.copysign(BOARD_Y - 0.3, y)
+        vy = -RESTITUTION * vy
+        # remaining time after the implied contact is ignored; position sits just inside the board
+    x = float(np.clip(x, -99.0, 99.0))
+    return x, y, vx, vy
+
+
+def _gap_is_board_occlusion(pose, last: dict, dt: float) -> bool:
+    """True only when the last sighting or the predicted in-ice position is fully hidden.
+
+    Partial contact with the board lip is not enough: far boards often stay visible, and a
+    detector gap there is a lost track rather than a hidden puck. Unknown pose cannot
+    establish occlusion. A velocity estimated across a long hole between direct sightings
+    is not used to invent a flight into the boards.
+    """
+    if pose is None or dt <= 0:
+        return False
+    last_vis = RV.classify_puck(pose, last["x"], last["y"])["visibility"]
+    if last_vis == RV.FULL:
+        return True
+    if not last.get("vel_ok", True):
+        return last_vis == RV.PARTIAL
+    speed = math.hypot(last["vx"], last["vy"])
+    steps = max(2, int(np.ceil(max(dt / 0.02, speed * dt / 0.25))))
+    hidden_now = False
+    for i in range(1, steps + 1):
+        t = dt * i / steps
+        x, y, _, _ = _coast_xy(last, t)
+        if RV._signed_outside_rink(x, y) > 0.0:
+            continue
+        vis = RV.classify_puck(pose, x, y)["visibility"]
+        if vis == RV.FULL:
+            hidden_now = True
+        elif i == steps:
+            hidden_now = False if vis == RV.VISIBLE else hidden_now
+    # Current predicted position must still be hidden. A puck that has already
+    # returned to visible ice is a lost track, not an ongoing board occlusion.
+    x, y, _, _ = _coast_xy(last, dt)
+    if RV._signed_outside_rink(x, y) <= 0.0:
+        vis_now = RV.classify_puck(pose, x, y)["visibility"]
+        if vis_now == RV.VISIBLE:
+            return False
+        if vis_now == RV.FULL:
+            return True
+    return hidden_now or last_vis == RV.PARTIAL
 
 
 def _hypotheses(x, y, vx, vy, dt, players_xy):
@@ -75,6 +131,7 @@ def annotate_board_track(
     frame_hw: tuple[int, int],
     players: pd.DataFrame | None = None,
     fps: float = 60.0,
+    poses: dict | None = None,
 ) -> tuple[pd.DataFrame, list[dict]]:
     """Add vis_state. Clear fabricated coordinates on unobserved frames inside a board occlusion."""
     if pk is None or not len(pk):
@@ -82,7 +139,7 @@ def annotate_board_track(
     out = pk.copy()
     if "observed" not in out.columns:
         out["observed"] = True
-    poses = _pose_map(H_map, frame_hw, None)
+    poses = _pose_map(H_map, frame_hw, poses)
     out["vis_state"] = DIRECT
     out["vis_class"] = RV.UNKNOWN
     hyps_log: list[dict] = []
@@ -100,6 +157,15 @@ def annotate_board_track(
         vis = RV.classify_puck(pose, x, y) if np.isfinite(x) and np.isfinite(y) else {"visibility": RV.UNKNOWN, "near_side": None}
         out.at[idx, "vis_class"] = vis["visibility"]
 
+        px, py = float(r.get("px", np.nan)), float(r.get("py", np.nan))
+        if (not observed) and pose is not None and np.isfinite(px) and np.isfinite(py):
+            if RV.first_surface(pose, (px, py))["surface"] == "dasher":
+                # Belief landed on the opaque board. That pixel is not an ice observation.
+                out.at[idx, "x_ft"] = np.nan
+                out.at[idx, "y_ft"] = np.nan
+                out.at[idx, "vis_class"] = RV.UNKNOWN
+                x = y = float("nan")
+
         if observed and np.isfinite(x) and np.isfinite(y):
             if vis["visibility"] == RV.PARTIAL:
                 state = PARTIAL
@@ -116,9 +182,15 @@ def annotate_board_track(
                 state = DIRECT
             out.at[idx, "vis_state"] = state
             vx = vy = 0.0
+            vel_ok = False
             if last is not None and t > last["t"]:
-                vx, vy = (x - last["x"]) / (t - last["t"]), (y - last["y"]) / (t - last["t"])
-            last = {"t": t, "frame": f, "x": x, "y": y, "vx": vx, "vy": vy}
+                dt_obs = t - last["t"]
+                vx, vy = (x - last["x"]) / dt_obs, (y - last["y"]) / dt_obs
+                # Velocity is usable only between nearby direct sightings.
+                vel_ok = dt_obs <= 0.25 and math.hypot(vx, vy) <= 180.0
+                if not vel_ok:
+                    vx = vy = 0.0
+            last = {"t": t, "frame": f, "x": x, "y": y, "vx": vx, "vy": vy, "vel_ok": vel_ok}
             continue
 
         # Unobserved. Decide whether the gap is a board occlusion.
@@ -130,14 +202,16 @@ def annotate_board_track(
             out.at[idx, "vis_state"] = LOST
             gap_open = False
             continue
-        last_vis = RV.classify_puck(poses.get(last["frame"]), last["x"], last["y"])
-        heading_in = (last["vy"] * (1.0 if last["y"] >= 0 else -1.0)) > 2.0 and abs(last["y"]) > 28.0
-        occluded = last_vis["visibility"] in (RV.FULL, RV.PARTIAL) or heading_in
+        pose_last = poses.get(last["frame"])
+        last_vis = RV.classify_puck(pose_last, last["x"], last["y"])
+        occluded = _gap_is_board_occlusion(pose_last, last, dt)
         if not occluded:
+            # Ordinary detector gap. Keep the belief coordinate; it is not a board occlusion.
             out.at[idx, "vis_state"] = LOST
             continue
         near = bool(last_vis.get("near_side")) if last_vis.get("near_side") is not None else abs(last["y"]) >= 30
         out.at[idx, "vis_state"] = NEAR if near else FAR
+        out.at[idx, "vis_class"] = RV.FULL
         # Do not present the belief coordinate as a located puck.
         out.at[idx, "x_ft"] = np.nan
         out.at[idx, "y_ft"] = np.nan

@@ -878,19 +878,21 @@ def detect_events(
                     fo_streak[dot].clear()
 
     if not len(pucks):
-        return pd.DataFrame(events)
+        return _tag_and_gate_occlusion_events(pd.DataFrame(events), pucks)
 
     raw_obs = _raw_observed(pucks, min_score=0.12)
     # Board-occlusion rows carry no ice coordinate on purpose; drop them from the geometric track
     # so a predicted path cannot complete a pass, shot, turnover or possession change.
+    # Ordinary unlocalizable gaps keep their belief coordinates and stay on the track.
+    occ_src = pucks
     if "vis_state" in pucks.columns:
         blocked = pucks["vis_state"].astype(str).isin(
-            ["OCCLUDED_NEAR_BOARD", "OCCLUDED_FAR_BOARD", "TEMPORARILY_UNLOCALIZABLE"]
+            ["OCCLUDED_NEAR_BOARD", "OCCLUDED_FAR_BOARD"]
         )
         pucks = pucks.loc[~blocked].copy()
     pk = _clean_puck_track(pucks, min_score=0.12, players=players)
     if len(pk) < 3:
-        return pd.DataFrame(events)
+        return _tag_and_gate_occlusion_events(pd.DataFrame(events), occ_src)
 
     n_pk = len(pk)
     xs = pk["x_ft"].to_numpy(dtype=np.float64)
@@ -1931,7 +1933,72 @@ def detect_events(
                 for _, r in ev_df.iterrows()
             ]
             ev_df = ev_df.loc[mask].reset_index(drop=True)
+    ev_df = _tag_and_gate_occlusion_events(ev_df, occ_src if "vis_state" in getattr(occ_src, "columns", []) else pucks)
     return ev_df
+
+
+_OCCLUSION_GATED = {
+    "PASS_COMPLETE", "BOARD_PASS", "SHOT_ATTEMPT", "GOAL", "TURNOVER",
+    "BLOCKED_SHOT", "ONE_TIMER", "REBOUND_SHOT", "ENTRY_DENIAL",
+}
+
+
+def _occlusion_windows(pucks: pd.DataFrame) -> list[tuple[float, float]]:
+    """Time spans from the first board-occlusion frame until the next direct or reacquired sample."""
+    if pucks is None or not len(pucks) or "vis_state" not in pucks.columns:
+        return []
+    st = pucks.sort_values("t" if "t" in pucks.columns else "frame")
+    windows = []
+    open_t = None
+    for r in st.itertuples():
+        state = str(getattr(r, "vis_state", ""))
+        t = float(r.t) if hasattr(r, "t") and np.isfinite(getattr(r, "t", np.nan)) else float(r.frame)
+        if state in ("OCCLUDED_NEAR_BOARD", "OCCLUDED_FAR_BOARD"):
+            if open_t is None:
+                open_t = t
+        elif open_t is not None and state in ("DIRECTLY_OBSERVED", "PARTIALLY_OCCLUDED", "REACQUIRED"):
+            windows.append((open_t, t))
+            open_t = None
+    return windows
+
+
+def _tag_and_gate_occlusion_events(ev_df: pd.DataFrame, pucks: pd.DataFrame) -> pd.DataFrame:
+    """Record puck provenance. Drop completed events that fall inside a board-occlusion window."""
+    if ev_df is None or not len(ev_df):
+        return ev_df
+    out = ev_df.copy()
+    by_frame = {}
+    if pucks is not None and len(pucks) and "frame" in pucks.columns:
+        for r in pucks.itertuples():
+            by_frame[int(r.frame)] = r
+    prov, vis, unc = [], [], []
+    for r in out.itertuples():
+        row = by_frame.get(int(r.frame))
+        observed = False
+        state = ""
+        if row is not None:
+            observed = str(getattr(row, "observed", "true")).lower() in ("true", "1")
+            state = str(getattr(row, "vis_state", "") or "")
+        if observed and state in ("", "DIRECTLY_OBSERVED", "PARTIALLY_OCCLUDED", "REACQUIRED"):
+            prov.append("direct" if state != "REACQUIRED" else "reacquired")
+            unc.append(0.0 if state != "PARTIALLY_OCCLUDED" else 0.5)
+        else:
+            prov.append("inferred")
+            unc.append(1.0)
+        vis.append(state or ("observed" if observed else "unobserved"))
+    out["puck_provenance"] = prov
+    out["puck_vis"] = vis
+    out["puck_uncertainty"] = unc
+    windows = _occlusion_windows(pucks) if pucks is not None else []
+    if windows and "event" in out.columns:
+        keep = []
+        for r in out.itertuples():
+            gated = str(r.event) in _OCCLUSION_GATED
+            inside = any(t0 < float(r.t) < t1 for t0, t1 in windows)
+            # An event emitted on the reacquisition frame itself is kept and tagged reacquired.
+            keep.append(not (gated and inside))
+        out = out.loc[keep].reset_index(drop=True)
+    return out
 
 
 _BREAKUP_SUBS = ("PASS_INTERCEPT", "GIVEAWAY", "TAKEAWAY", "INTERCEPT")

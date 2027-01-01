@@ -1316,5 +1316,11 @@ def solve_shot_ptz_bundle_adjustment(
         "med_line_ft": float(np.median(np.concatenate(all_line))) if all_line else float("nan"),
         "med_board_ft": float(np.median(np.concatenate(all_board))) if all_board else float("nan"),
         "med_flow_px": float(np.median(np.concatenate(all_flow))) if all_flow else float("nan"),
+        "n_line_corr": int(sum(len(v[0]) for v in obs_lines2.values())),
+        "n_circle_corr": int(sum(len(v[0]) for v in obs_circles2.values())),
+        "n_board_corr": int(sum(len(v) for v in obs_boards2.values())),
+        "n_line_frames": int(len(obs_lines2)),
+        "n_circle_frames": int(len(obs_circles2)),
+        "n_board_frames": int(len(obs_boards2)),
     }
     return H_out, res_out, meta

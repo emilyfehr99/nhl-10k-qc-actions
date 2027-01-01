@@ -32,14 +32,56 @@ def test_occlusion_gap_clears_predicted_coords_and_reacquires():
     pk = pd.DataFrame(rows)
     out, hyps = PB.annotate_board_track(pk, {f: H for f in pk.frame}, HW, fps=60.0)
     gap = out[out.frame == 10].iloc[0]
-    assert gap.vis_state in (PB.NEAR, PB.FAR, PB.LOST)
-    if gap.vis_state in (PB.NEAR, PB.FAR):
-        assert not np.isfinite(gap.x_ft)
-        assert bool(gap.observed) is False
-        assert hyps and hyps[0]["hypotheses"]
-        assert all(h["kind"] for h in hyps[0]["hypotheses"])
+    assert gap.vis_state in (PB.NEAR, PB.FAR)
+    assert not np.isfinite(gap.x_ft)
+    assert bool(gap.observed) is False
+    assert hyps and hyps[0]["hypotheses"]
+    assert all(h["kind"] for h in hyps[0]["hypotheses"])
     assert out[out.frame == 16].iloc[0].vis_state == PB.REACQ
     assert out[out.frame == 0].iloc[0].vis_state == PB.DIRECT
+
+
+def test_visible_far_board_coast_is_not_occlusion():
+    H = _H()
+    rows = [
+        {"frame": 0, "t": 0.0, "x_ft": 10.0, "y_ft": -20.0, "score": 0.9, "observed": True},
+        {"frame": 6, "t": 6 / 60.0, "x_ft": 11.0, "y_ft": -26.0, "score": 0.9, "observed": True},
+        {"frame": 18, "t": 18 / 60.0, "x_ft": 12.0, "y_ft": -34.0, "score": 0.4, "observed": False},
+    ]
+    out, hyps = PB.annotate_board_track(pd.DataFrame(rows), {0: H, 6: H, 18: H}, HW, fps=60.0)
+    # Camera on +Y sees the far boards; a gap there is a lost track, not hidden ice.
+    assert out[out.frame == 18].iloc[0].vis_state == PB.LOST
+    assert hyps == []
+
+
+def test_belief_pixel_on_dasher_is_not_kept_as_ice():
+    import rink_visibility as V
+
+    H = _H()
+    pose = V.recover_pose_from_homography(H, HW)
+    uv = pose.project([[0.0, 42.5, 1.8]])[0]
+    rows = [
+        {"frame": 0, "t": 0.0, "x_ft": 0.0, "y_ft": 0.0, "px": 640.0, "py": 360.0, "score": 0.9, "observed": True},
+        {"frame": 4, "t": 4 / 60.0, "x_ft": 0.0, "y_ft": 41.0, "px": float(uv[0]), "py": float(uv[1]),
+         "score": 0.4, "observed": False},
+    ]
+    out, _ = PB.annotate_board_track(pd.DataFrame(rows), {0: H, 4: H}, HW, fps=60.0)
+    gap = out[out.frame == 4].iloc[0]
+    assert not np.isfinite(gap.x_ft)
+    assert bool(gap.observed) is False
+
+
+def test_visible_gap_is_not_called_board_occlusion():
+    H = _H()
+    rows = [
+        {"frame": 0, "t": 0.0, "x_ft": 0.0, "y_ft": 0.0, "score": 0.9, "observed": True},
+        {"frame": 4, "t": 4 / 60.0, "x_ft": 1.0, "y_ft": 0.5, "score": 0.4, "observed": False},
+        {"frame": 8, "t": 8 / 60.0, "x_ft": 2.0, "y_ft": 1.0, "score": 0.9, "observed": True},
+    ]
+    out, hyps = PB.annotate_board_track(pd.DataFrame(rows), {0: H, 4: H, 8: H}, HW, fps=60.0)
+    assert out[out.frame == 4].iloc[0].vis_state == PB.LOST
+    assert np.isfinite(out[out.frame == 4].iloc[0].x_ft)
+    assert hyps == []
 
 
 def test_events_ignore_occluded_rows():
@@ -54,3 +96,6 @@ def test_events_ignore_occluded_rows():
     ev = EV.detect_events(pl, pk)
     # No completed event may be minted from the blank occlusion row.
     assert ev is not None
+    if len(ev):
+        assert "puck_provenance" in ev.columns
+        assert not ((ev["event"].isin(["PASS_COMPLETE", "SHOT_ATTEMPT", "TURNOVER"])) & (ev["t"] > 0.0) & (ev["t"] < 0.07)).any()
