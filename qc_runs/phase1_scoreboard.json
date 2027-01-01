@@ -1,0 +1,231 @@
+{
+  "phase": 1,
+  "detector_commit": "133f904",
+  "clip": {
+    "video": "OTT at TBL goal highlight",
+    "game_id": 2025020011,
+    "clip_id": 6382532870112,
+    "event_id": 258,
+    "period": 3,
+    "home": "TBL",
+    "away": "OTT",
+    "settings": "stride 2, fast, puck imgsz 960, skip-render, scorebug 0"
+  },
+  "team_ownership_game_2025020011": {
+    "blocked_shot_owner_is_shooter": "32/32",
+    "faceoff_owner_is_winner": "55/55",
+    "giveaway_owner_is_player_team": "29/29",
+    "takeaway_owner_is_player_team": "6/6"
+  },
+  "scorebug": {
+    "reads_with_clock": 60,
+    "window_s": [
+      0.0,
+      33.5335
+    ],
+    "later_frames_have_no_scorebug": [
+      2100,
+      2400,
+      3000,
+      3600
+    ]
+  },
+  "alignment": {
+    "orientation_sign_agrees": true,
+    "sprite_goal_frame": 89,
+    "sprite_puck_ft": [
+      -88.91,
+      -0.32
+    ],
+    "pbp_goal_xy": [
+      -80,
+      0
+    ],
+    "clock_mapped_goal_t": 18.5185,
+    "clock_freeze_estimate_t": 18.27,
+    "visual": "At 18.52-18.90 the clock shows 1:47 and play is still live. Celebration is visible by 19.35. Puck crossing was not observed. Foot error withheld."
+  },
+  "faceoff_caveat": "Event 1153 is stamped 18:13, the same stopped clock as the goal, so clock mapping places it at 18.52s. The video at that time is still the goal scramble, not a faceoff. The faceoff false negative is not a verified miss.",
+  "shot_crosscheck_caveat": "full_game.nhl_shots_in_video infers period from clock resets and starts at period 1. This clip starts in period 3, so that helper returned no shots. Clip scoring used the clip period instead.",
+  "evaluation": {
+    "match_window_s": 3.0,
+    "clock_tolerance_s": 1.0,
+    "clock_window_s": [
+      0.0,
+      33.533500000000004
+    ],
+    "visible_truth": 4,
+    "mapped_truth": [
+      {
+        "event_id": 1157,
+        "type": "giveaway",
+        "team": "HOME",
+        "period": 3,
+        "time_in_period": "18:06",
+        "t_video": 11.5115,
+        "clock_error_s": 0.0
+      },
+      {
+        "event_id": 163,
+        "type": "shot-on-goal",
+        "team": "AWAY",
+        "period": 3,
+        "time_in_period": "18:12",
+        "t_video": 17.517500000000002,
+        "clock_error_s": 0.0
+      },
+      {
+        "event_id": 258,
+        "type": "goal",
+        "team": "AWAY",
+        "period": 3,
+        "time_in_period": "18:13",
+        "t_video": 18.5185,
+        "clock_error_s": 0.0
+      },
+      {
+        "event_id": 1153,
+        "type": "faceoff",
+        "team": "HOME",
+        "period": 3,
+        "time_in_period": "18:13",
+        "t_video": 18.5185,
+        "clock_error_s": 0.0
+      }
+    ],
+    "unmapped_truth": 202,
+    "unmapped_by_reason": {
+      "other_period": 155,
+      "clock_not_visible": 47
+    },
+    "unmapped_named": [],
+    "unscored_predictions": [
+      {
+        "index": 4,
+        "type": "shot-on-goal",
+        "team": "AWAY",
+        "t": 37.971,
+        "x": -69.8,
+        "y": 9.1,
+        "source_event": "SHOT_ATTEMPT",
+        "reason": "outside_clock_window",
+        "clock_window_s": [
+          0.0,
+          33.533500000000004
+        ]
+      },
+      {
+        "index": 5,
+        "type": "goal",
+        "team": "AWAY",
+        "t": 38.005,
+        "x": -89.0,
+        "y": -1.1,
+        "source_event": "GOAL",
+        "reason": "outside_clock_window",
+        "clock_window_s": [
+          0.0,
+          33.533500000000004
+        ]
+      }
+    ],
+    "shot_crosscheck": [],
+    "excluded_predictions": [],
+    "score": {
+      "goal": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 1,
+        "precision": null,
+        "recall": 0.0,
+        "truth_visible": 1,
+        "pred": 0
+      },
+      "shot-on-goal": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 1,
+        "precision": null,
+        "recall": 0.0,
+        "truth_visible": 1,
+        "pred": 0
+      },
+      "missed-shot": {
+        "tp": 0,
+        "fp": 1,
+        "fn": 0,
+        "precision": 0.0,
+        "recall": null,
+        "truth_visible": 0,
+        "pred": 1
+      },
+      "blocked-shot": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0,
+        "precision": null,
+        "recall": null,
+        "truth_visible": 0,
+        "pred": 0
+      },
+      "faceoff": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 1,
+        "precision": null,
+        "recall": 0.0,
+        "truth_visible": 1,
+        "pred": 0
+      },
+      "giveaway": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 1,
+        "precision": null,
+        "recall": 0.0,
+        "truth_visible": 1,
+        "pred": 0
+      },
+      "takeaway": {
+        "tp": 0,
+        "fp": 0,
+        "fn": 0,
+        "precision": null,
+        "recall": null,
+        "truth_visible": 0,
+        "pred": 0
+      }
+    },
+    "matches": [],
+    "predictions_missing_team": [],
+    "coverage": {
+      "frames": 2115,
+      "calibrated_frames": 1324,
+      "calibrated_pct": 62.6,
+      "observed_puck_frames": 271,
+      "observed_puck_pct": 12.81,
+      "observed_denominator": "calibrated_meta_frames"
+    },
+    "orientation": {
+      "period": 3,
+      "home_defending_side": "left",
+      "pbp_x": -80,
+      "pbp_y": 0,
+      "sprite_goal_frame": 89,
+      "sprite_x": -88.91,
+      "sprite_y": -0.32,
+      "sign_agrees": true
+    },
+    "sprite_error": {
+      "reported": false,
+      "reason": "time_alignment_not_verified"
+    },
+    "team_rules": {
+      "blocked_shot_nhl_owner": "shooting_team",
+      "blocked_shot_prediction_team_flipped": true,
+      "giveaway_prediction_team_flipped": true,
+      "faceoff_nhl_owner": "winning_team"
+    }
+  },
+  "unlabeled": "qc_runs/label_passes_zone_entries.csv"
+}
