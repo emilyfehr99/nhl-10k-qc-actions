@@ -1310,6 +1310,9 @@ def solve_shot_ptz_bundle_adjustment(
     meta = {
         "ok": True,
         "tripod": (float(Xc), float(Yc), float(Zc), float(roll)),
+        "pan": [float(sol2.x[4 + 3 * t]) for t in range(T)],
+        "tilt": [float(sol2.x[4 + 3 * t + 1]) for t in range(T)],
+        "log_f": [float(sol2.x[4 + 3 * t + 2]) for t in range(T)],
         "med_line_ft": float(np.median(np.concatenate(all_line))) if all_line else float("nan"),
         "med_board_ft": float(np.median(np.concatenate(all_board))) if all_board else float("nan"),
         "med_flow_px": float(np.median(np.concatenate(all_flow))) if all_flow else float("nan"),

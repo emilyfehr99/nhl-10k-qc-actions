@@ -63,6 +63,21 @@ def test_pose_recovery_matches_ptz_camera():
     assert "principal_point_at_centre" in pose.assumptions
 
 
+def test_calib_record_marks_cuts_and_invalid_frames():
+    from hockey_research.render_nhl_broadcast import _calib_frame_records
+
+    H = np.linalg.inv(R.ptz_H_ft_to_img(0.0, 110.0, 38.0, 0.0, 0.0, 0.35, np.log(1800.0), HW))
+    f_idx = [0, 2, 4, 6]
+    shots = [(0, 2), (2, 4)]
+    H_map = {0: H, 2: H, 4: None, 6: H}
+    rec = _calib_frame_records(f_idx, shots, H_map, {0: 0.3, 2: 0.4, 6: 1.1},
+                               {0: "ba_ptz", 2: "feature_fb", 6: "seed_flow"}, {}, HW)
+    assert rec["0"]["valid"] and rec["0"]["pose_source"] == "homography_zhang"
+    assert rec["4"]["valid"] is False and rec["4"]["confidence"] == 0.0
+    assert rec["4"]["cut"] is True  # frame 4 starts the second shot
+    assert rec["0"]["cut"] is False
+
+
 def test_pixel_on_near_dasher_is_not_ice():
     pose = _pose(110.0, 38.0)
     # Project a point on the near dasher face, halfway up the board.

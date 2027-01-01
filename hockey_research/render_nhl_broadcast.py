@@ -36,6 +36,7 @@ import rink as RINK  # noqa: E402
 import rink_tracker as RT  # noqa: E402
 import puck_crop as PCROP  # noqa: E402
 import scorebug as SB  # noqa: E402
+import rink_visibility as RV  # noqa: E402
 import systems as SYS  # noqa: E402
 
 # Fallback telemetry: every rescue path records what fired, where, and how much
@@ -257,6 +258,60 @@ def _score_puck_candidate(gray, prev_warp_diff, next_warp_diff, px, py, raw_sc, 
     if consensus:
         unary += 0.25
     return float(unary) if unary > 0.10 else None
+
+
+def _calib_frame_records(f_indices, shots, H_map, res_map, h_method, ba_pose, frame_hw) -> dict:
+    """Per-frame calibration state. Pose from BA when that shot solved; otherwise Zhang recovery from H.
+
+    A recovered pose is tagged with its assumptions. It is not a full 3-D calibration.
+    """
+    shot_of = {}
+    for s_idx, (sa, sb) in enumerate(shots):
+        for k in range(sa, sb):
+            shot_of[k] = s_idx
+    cut_frames = {f_indices[sa] for sa, _ in shots[1:]}
+    out = {}
+    prev_H = None
+    for k, f in enumerate(f_indices):
+        H = H_map.get(f)
+        s_idx = shot_of.get(k, -1)
+        pose_src = None
+        pose_c = None
+        ptz = ba_pose.get(s_idx)
+        if H is not None and ptz and ptz.get("pan") and (k - shots[s_idx][0]) < len(ptz["pan"]):
+            i = k - shots[s_idx][0]
+            pose = RV.pose_from_ptz(ptz["tripod"], ptz["pan"][i], ptz["tilt"][i], ptz["log_f"][i], frame_hw, RINK)
+            pose_src, pose_c = pose.source, [round(float(v), 2) for v in pose.C]
+        elif H is not None:
+            pose = RV.recover_pose_from_homography(np.asarray(H, float), frame_hw)
+            if pose is not None:
+                pose_src, pose_c = pose.source, [round(float(v), 2) for v in pose.C]
+        res = res_map.get(f)
+        conf = 0.0
+        if H is not None:
+            conf = 0.85 if h_method.get(f) == "ba_ptz" else 0.55
+            if res is not None and np.isfinite(res):
+                conf *= float(np.clip(1.0 - float(res) / 2.5, 0.15, 1.0))
+        motion = None
+        if H is not None and prev_H is not None:
+            h, w = frame_hw
+            c0 = RINK.image_to_feet(prev_H, np.array([[0.5 * w, 0.55 * h]]))[0]
+            c1 = RINK.image_to_feet(H, np.array([[0.5 * w, 0.55 * h]]))[0]
+            if np.isfinite(c0).all() and np.isfinite(c1).all():
+                motion = round(float(np.hypot(c1[0] - c0[0], c1[1] - c0[1])), 3)
+        out[str(f)] = {
+            "valid": H is not None,
+            "method": h_method.get(f, "none"),
+            "residual_ft": None if res is None or not np.isfinite(res) else round(float(res), 3),
+            "confidence": round(conf, 3),
+            "pose_source": pose_src,
+            "camera_xyz": pose_c,
+            "camera_motion_ft": motion,
+            "cut": f in cut_frames,
+        }
+        if H is not None:
+            prev_H = H
+    return out
 
 
 def _of_chain_H(
@@ -1153,6 +1208,7 @@ def main() -> None:
         H_i2f_map, res_map, rink_mask_per_k = {}, {}, {}
         h_method: dict[int, str] = {}  # fidx -> which stage produced its homography
         ba_meta: dict[int, dict] = {}  # s_idx -> compact PTZ-BA outcome
+        ba_pose: dict[int, dict] = {}  # s_idx -> tripod + per-frame pan/tilt/log_f when BA succeeded
         shot0_tripod = None
 
         def _best_raw_puck_px(k_idx: int):
@@ -1291,7 +1347,9 @@ def main() -> None:
                 anchor_pts_t0=anchor_pts_t0, init_tripod=init_tripod, f_bounds=f_bounds,
             )
             print(f"SHOT {s_idx} PTZ-BA: {meta}")
-            ba_meta[s_idx] = {k: v for k, v in meta.items() if k != "tripod"}
+            ba_meta[s_idx] = {k: v for k, v in meta.items() if k not in ("tripod", "pan", "tilt", "log_f")}
+            if meta.get("ok") and meta.get("tripod") is not None:
+                ba_pose[s_idx] = meta
             if s_idx == 0 and meta.get("ok"):
                 shot0_tripod = meta["tripod"]
 
@@ -1570,10 +1628,14 @@ def main() -> None:
         n_cal = sum(1 for f in f_indices if H_i2f_map.get(f) is not None)
         print(f"CALIB_STATS frames={len(f_indices)} calibrated={n_cal} pct={100.0 * n_cal / max(len(f_indices), 1):.1f} "
               f"methods={dict(Counter(h_method.get(f, 'none') for f in f_indices))}", flush=True)
+        calib_frames = _calib_frame_records(
+            f_indices, shots, H_i2f_map, res_map, h_method, ba_pose, (fh, fw),
+        )
         (cache / "meta.json").write_text(json.dumps({
             "shots": shots, "res_map": {str(k): v for k, v in res_map.items()},
             "h_method": {str(f): h_method.get(f, "none") for f in f_indices},
             "calib": {"frames": len(f_indices), "calibrated": n_cal},
+            "calib_frames": calib_frames,
         }))
 
     # Ensure timestamp column on pucks
