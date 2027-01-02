@@ -3,4 +3,6 @@ uvicorn[standard]
 httpx
 beautifulsoup4
 yt-dlp
-curl_cffi>=0.11
+# yt-dlp 2026.12.12 accepts curl-cffi>=0.5.10,<0.18. 0.18 installs, then
+# Chrome impersonation is unavailable and every ok.ru extract fails.
+curl_cffi>=0.11,<0.18

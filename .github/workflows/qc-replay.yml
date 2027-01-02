@@ -128,7 +128,13 @@ jobs:
           if [ -n "${{ inputs.q }}" ]; then args+=(--q "${{ inputs.q }}"); fi
           if [ -n "${{ inputs.start }}" ]; then args+=(--start "${{ inputs.start }}" --end "${{ inputs.end }}"); fi
           if [ "${{ inputs.live_only || '1' }}" = "1" ]; then args+=(--live-only); fi
-          "${args[@]}"
+          status=0
+          "${args[@]}" || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "---- video-pull api log ----"
+            tail -n 160 /tmp/video_pull_api.log || true
+            exit "$status"
+          fi
 
       - name: Upload QC artifacts
         if: always()

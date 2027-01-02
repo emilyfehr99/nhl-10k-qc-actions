@@ -205,6 +205,15 @@ def _get_json(url: str, retries: int = 3, timeout: float = 60.0) -> dict:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                detail = ""
+            if detail:
+                e = urllib.error.HTTPError(
+                    e.url, e.code, f"{e.reason}: {detail[:500]}", e.headers, None
+                )
             # 4xx (except 429) are deterministic — don't waste retries on 404/400.
             if 400 <= e.code < 500 and e.code != 429:
                 raise
@@ -450,6 +459,13 @@ def _download(params: dict[str, str], dest: Path, retries: int = 3) -> None:
             if dest.stat().st_size >= 50_000:
                 return
             last = RuntimeError(f"download too small ({dest.stat().st_size} bytes)")
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                detail = ""
+            last = RuntimeError(f"HTTP {e.code}: {detail[:500] or e.reason}")
         except Exception as e:
             last = e
         if dest.exists():

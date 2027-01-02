@@ -20,6 +20,8 @@ try:
 except Exception:
     IMPERSONATE = None
 
+_IMPERSONATE_READY: bool | None = None
+
 app = FastAPI(title="video-pull-api")
 
 DOWNLOAD_DIR = Path(__file__).parent / "downloads"
@@ -217,6 +219,27 @@ def listing_links(url: str, page: int = 1) -> tuple[str, str, list[dict], dict[i
     return result
 
 
+def impersonate_target():
+    """Return the Chrome impersonation target only when yt-dlp can use it.
+
+    A curl_cffi release outside yt-dlp's supported range still imports, then
+    every extract fails with "Impersonate target chrome is not available".
+    """
+    global _IMPERSONATE_READY
+    if IMPERSONATE is None:
+        return None
+    if _IMPERSONATE_READY is None:
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "impersonate": IMPERSONATE}) as ydl:
+                _IMPERSONATE_READY = bool(ydl._impersonate_target_available(IMPERSONATE))
+        except Exception as exc:
+            print(f"[video-pull] chrome impersonate unavailable: {exc}", flush=True)
+            _IMPERSONATE_READY = False
+        if not _IMPERSONATE_READY:
+            print("[video-pull] chrome impersonate unavailable; extracting without it", flush=True)
+    return IMPERSONATE if _IMPERSONATE_READY else None
+
+
 def ydl_opts(**extra) -> dict:
     opts = {
         "quiet": True,
@@ -224,8 +247,9 @@ def ydl_opts(**extra) -> dict:
         "noplaylist": True,
         "socket_timeout": 30,
     }
-    if IMPERSONATE is not None:
-        opts["impersonate"] = IMPERSONATE
+    target = impersonate_target()
+    if target is not None:
+        opts["impersonate"] = target
     opts.update(extra)
     return opts
 
@@ -296,17 +320,35 @@ def find_video_source(page_url: str) -> tuple[str, dict]:
     raise HTTPException(status_code=404, detail="No downloadable video found on page")
 
 
+def is_listing_url(url: str) -> bool:
+    """True for share links and listing homes that are not themselves videos.
+
+    yt-dlp's generic extractor follows share.google onto the hockeyreplays
+    listing and can stall for a minute per attempt. A game page still has to
+    be probed first: its sidebar links would otherwise steal index 0.
+    """
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if host == "share.google" or host.endswith(".share.google"):
+        return True
+    if host in {"hockeyreplays.com", "www.hockeyreplays.com"} and parsed.path.strip("/") == "":
+        return True
+    return False
+
+
 def resolve_target(url: str, index: int = 0, page: int = 1, q: str | None = None) -> tuple[str, str, dict]:
     """Resolve any supported URL to (page_url, video_source, info).
 
     Order matters: a direct video/embed URL must win over listing detection,
     otherwise pages that merely contain links (e.g. related-video sidebars)
-    would be misrouted.
+    would be misrouted. Share and listing URLs skip that probe: they are not
+    videos, and the generic extract can stall past the planner timeout.
     """
     # 1) direct video / embed / media URL
-    info = probe_video(url)
-    if info:
-        return url, url, info
+    if not is_listing_url(url):
+        info = probe_video(url)
+        if info:
+            return url, url, info
 
     # 2) listing / share page -> pick a link -> find its video
     final_url, _, all_links, _pages = listing_links(url, page)

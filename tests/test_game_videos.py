@@ -104,6 +104,142 @@ def test_clip_frames_keep_grays_and_redecode_color():
     assert ks == list(range(len(clip.grays)))
 
 
+def test_share_listing_is_not_sent_through_the_video_extractor(monkeypatch):
+    import video_pull.app as vp
+
+    probed: list[str] = []
+
+    def fake_probe(url, retries=2):
+        probed.append(url)
+        return None
+
+    monkeypatch.setattr(vp, "probe_video", fake_probe)
+    monkeypatch.setattr(
+        vp,
+        "listing_links",
+        lambda url, page=1: (
+            "https://hockeyreplays.com/",
+            "NHL Full Game Replays",
+            [{"url": "https://hockeyreplays.com/rangers-stars", "title": "New York Rangers @ Dallas Stars"}],
+            {},
+        ),
+    )
+    monkeypatch.setattr(
+        vp,
+        "find_video_source",
+        lambda page_url: ("https://ok.ru/videoembed/1", {"duration": 7133, "title": "."}),
+    )
+    page_url, source, info = vp.resolve_target("https://share.google/y9MTiEiw6P0YHWzkG", index=0)
+    assert probed == []
+    assert page_url.endswith("/rangers-stars")
+    assert source == "https://ok.ru/videoembed/1"
+    assert info["duration"] == 7133
+    assert vp.is_listing_url("https://hockeyreplays.com/")
+    assert not vp.is_listing_url(
+        "https://hockeyreplays.com/new-york-rangers-dallas-stars-nhl-regular-season-full-game-replay-december-31-2026"
+    )
+    assert not vp.is_listing_url("https://ok.ru/videoembed/17537033308844")
+
+
+def test_game_page_is_still_probed_before_sidebar_links(monkeypatch):
+    import video_pull.app as vp
+
+    page = "https://hockeyreplays.com/new-york-rangers-dallas-stars-nhl-regular-season-full-game-replay-december-31-2026"
+    probed: list[str] = []
+
+    def fake_probe(url, retries=2):
+        probed.append(url)
+        return {"duration": 7133, "title": "."}
+
+    monkeypatch.setattr(vp, "probe_video", fake_probe)
+    page_url, source, info = vp.resolve_target(page, index=0)
+    assert probed == [page]
+    assert page_url == page
+    assert source == page
+    assert info["duration"] == 7133
+
+
+def test_curl_cffi_stays_inside_the_yt_dlp_impersonate_range():
+    text = (ROOT / "video_pull" / "requirements.txt").read_text()
+    assert "curl_cffi>=0.11,<0.18" in text
+
+
+def test_unavailable_chrome_impersonate_is_not_requested(monkeypatch):
+    import video_pull.app as vp
+
+    monkeypatch.setattr(vp, "_IMPERSONATE_READY", False)
+    opts = vp.ydl_opts()
+    assert "impersonate" not in opts
+
+
+def test_download_error_keeps_the_api_detail(tmp_path):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"detail": "ffmpeg clip failed: HTTP 403"}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    old = GV.api_base
+    GV.api_base = lambda: f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        try:
+            GV._download({"url": "https://ok.ru/videoembed/1"}, tmp_path / "clip.mp4", retries=1)
+        except SystemExit as exc:
+            assert "ffmpeg clip failed" in str(exc)
+            assert "HTTP 403" in str(exc)
+        else:
+            raise AssertionError("failed download was treated as success")
+    finally:
+        GV.api_base = old
+        server.shutdown()
+
+
+def test_probe_error_keeps_the_api_detail():
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"detail": "Upstream video extract failed for https://ok.ru/videoembed/1: blocked"}).encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/probe"
+        try:
+            GV._get_json(url, retries=1, timeout=5)
+        except Exception as exc:
+            assert "Upstream video extract failed" in str(exc)
+            assert "ok.ru/videoembed/1" in str(exc)
+        else:
+            raise AssertionError("502 probe was treated as success")
+    finally:
+        server.shutdown()
+
+
 def test_timeline_joins_part_clips_and_leaves_a_full_game_alone():
     from video_pull.app import timeline_pieces
     assert timeline_pieces([2400, 2400], 2300, 2600) == [(0, 2300.0, 2400.0), (1, 0.0, 200.0)]

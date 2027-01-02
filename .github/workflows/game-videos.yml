@@ -113,7 +113,13 @@ jobs:
           else
             args+=(--start "$START" --end "$END")
           fi
-          "${args[@]}"
+          status=0
+          "${args[@]}" || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "---- video-pull api log ----"
+            tail -n 120 /tmp/video_pull_api.log || true
+            exit "$status"
+          fi
           python - <<'PY'
           import json, os
           plan = json.load(open("plan.json"))
@@ -123,9 +129,13 @@ jobs:
           print(f"games={len(plan['games'])} segments={len(plan['segments'])}")
           PY
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: game-plan
-          path: plan.json
+          path: |
+            plan.json
+            /tmp/video_pull_api.log
+          if-no-files-found: warn
           retention-days: 14
 
   model:
@@ -194,7 +204,13 @@ jobs:
           if [ -n "$SEG_SOURCE" ]; then
             args+=(--video-url "$SEG_SOURCE" --title "$SEG_TITLE" --home "$SEG_HOME" --away "$SEG_AWAY")
           fi
-          "${args[@]}"
+          status=0
+          "${args[@]}" || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "---- video-pull api log ----"
+            tail -n 160 /tmp/video_pull_api.log || true
+            exit "$status"
+          fi
       - name: Upload clip
         if: always()
         uses: actions/upload-artifact@v4
@@ -203,6 +219,7 @@ jobs:
           path: |
             nhl_10k_qc_overlays/*.mp4
             qc_events/**
+            /tmp/video_pull_api.log
           if-no-files-found: warn
           retention-days: 14
 
