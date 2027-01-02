@@ -164,6 +164,15 @@ def test_curl_cffi_stays_inside_the_yt_dlp_impersonate_range():
     assert "curl_cffi>=0.11,<0.18" in text
 
 
+def test_game_videos_combine_fails_when_the_overlay_is_missing():
+    text = (ROOT / ".github" / "workflows" / "game-videos.yml").read_text()
+    assert "continue-on-error: true\n        run: python -m hockey_research.game_videos --combine" not in text
+    assert "if-no-files-found: error" in text
+    assert "--batch-size 20" in text
+    assert "combine did not produce a finished overlay for every game" in text
+    assert "cp /tmp/video_pull_api.log video_pull_api.log" in text
+
+
 def test_unavailable_chrome_impersonate_is_not_requested(monkeypatch):
     import video_pull.app as vp
 

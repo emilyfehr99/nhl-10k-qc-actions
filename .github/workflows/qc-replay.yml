@@ -136,6 +136,14 @@ jobs:
             exit "$status"
           fi
 
+      - name: Stage QC artifacts inside the workspace
+        if: always()
+        run: |
+          # upload-artifact nests every file when any path is absolute.
+          mkdir -p qc_replay_upload
+          cp /tmp/video_pull_api.log qc_replay_upload/video_pull_api.log || true
+          cp -a /tmp/qc_replay/. qc_replay_upload/ || true
+
       - name: Upload QC artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -143,14 +151,6 @@ jobs:
           name: qc-replay-report
           path: |
             qc_replay_report.json
-            /tmp/video_pull_api.log
-            /tmp/qc_replay/*/events.csv
-            /tmp/qc_replay/*/analytics.json
-            /tmp/qc_replay/*/qc_flags.json
-            /tmp/qc_replay/*/scorebug_truth.json
-            /tmp/qc_replay/*/adjudication_report.json
-            /tmp/qc_replay/*/playlog.json
-            /tmp/qc_replay/*/render.log
-            /tmp/qc_replay/*/debug_frames.jpg
+            qc_replay_upload/**
           if-no-files-found: warn
           retention-days: 14

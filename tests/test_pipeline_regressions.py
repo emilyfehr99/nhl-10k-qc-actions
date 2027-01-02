@@ -133,3 +133,82 @@ def test_shot_detected_at_stride_6_10fps():
     players = pd.DataFrame(pl_rows)
     ev = EV.detect_events(players, pucks)
     assert "SHOT_ATTEMPT" in set(ev["event"]), f"expected SHOT_ATTEMPT, got:\n{ev}"
+
+
+def test_extract_json_array_ignores_think_block():
+    raw = '<think>maybe [not json]</think>\n[{"i": 0, "verdict": "keep"}]'
+    out = CVE.extract_json_array(raw)
+    assert out == [{"i": 0, "verdict": "keep"}]
+
+
+def test_ollama_verify_budget_covers_a_56_event_batch():
+    captured = {}
+
+    class Resp:
+        def read(self):
+            return json.dumps({"response": "[]", "done_reason": "stop"}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=0):
+        captured["body"] = json.loads(req.data.decode())
+        return Resp()
+
+    with patch("urllib.request.urlopen", fake_urlopen):
+        CVE.call_ollama("verify", "qwen3:1.7b")
+    opts = captured["body"]["options"]
+    # Measured 56-event verdict JSON is about 3200 tokens. 2048 truncated it.
+    assert opts["num_predict"] >= 4096
+    assert opts["num_ctx"] >= opts["num_predict"] + 2048
+
+
+def test_truncated_ollama_output_is_not_parsed_as_a_verdict():
+    class Resp:
+        def read(self):
+            return json.dumps({
+                "response": '[{"i": 0, "verdict": "keep"',
+                "done_reason": "length",
+            }).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch("urllib.request.urlopen", lambda req, timeout=0: Resp()):
+        try:
+            CVE.call_ollama("verify", "qwen3:1.7b")
+        except RuntimeError as exc:
+            assert "truncated" in str(exc)
+        else:
+            raise AssertionError("truncated ollama output was treated as complete")
+
+
+def test_verify_batch_splits_when_one_response_cannot_hold_every_verdict():
+    rows = [
+        {"frame": str(i), "t": str(i), "event": "ZONE_ENTRY", "subtype": "", "team": "HOME",
+         "track_id": "1", "x_ft": "0", "y_ft": "0", "x_start_ft": "", "y_start_ft": "",
+         "x_end_ft": "", "y_end_ft": "", "meta": ""}
+        for i in range(4)
+    ]
+    calls = {"n": 0}
+
+    def fake_backend(prompt, backend, model, system=None):
+        calls["n"] += 1
+        n = prompt.count("ZONE_ENTRY")
+        if n > 2:
+            return "not json"
+        return json.dumps([
+            {"i": i, "verdict": "keep", "event": "ZONE_ENTRY", "subtype": "", "confidence": 0.5, "note": "ok"}
+            for i in range(n)
+        ])
+
+    with patch.object(CVE, "call_backend", fake_backend):
+        out = CVE.verify_batch(rows, "ollama", "qwen3:1.7b")
+    assert [r["verifier_verdict"] for r in out] == ["keep"] * 4
+    assert calls["n"] >= 3

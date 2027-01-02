@@ -258,9 +258,15 @@ jobs:
         with:
           name: game-plan
           path: .
+      - name: Require plan.json at the workspace root
+        run: |
+          if [ ! -f plan.json ]; then
+            echo "plan.json missing after artifact download"
+            find . -name plan.json -o -name video_pull_api.log | head -40
+            exit 1
+          fi
       - name: Concatenate the clips into the full game
         id: combine
-        continue-on-error: true
         run: python -m hockey_research.game_videos --combine "${{ matrix.game }}" --plan plan.json --parts-dir parts
       - name: Install Ollama (free CPU inference on the runner)
         if: inputs.intel_backend == 'ollama'
@@ -294,14 +300,13 @@ jobs:
           print(f"{len(rows)} events from {len(csvs)} segments")
           PY
       - name: Verify events (LLM backend)
-        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
-          args=(--events events_all.csv --backend "${{ inputs.intel_backend }}" --batch-size 100 --out events_verified.csv)
+          args=(--events events_all.csv --backend "${{ inputs.intel_backend }}" --batch-size 20 --out events_verified.csv)
           if [ "${{ inputs.intel_backend }}" = "ollama" ]; then args+=(--model "${{ inputs.ollama_model }}"); fi
           python -m hockey_research.claude_verify_events "${args[@]}"
       - name: Game intelligence report
@@ -363,7 +368,7 @@ jobs:
         with:
           name: full-game-${{ matrix.game }}
           path: nhl_10k_qc_overlays/*.mp4
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
       - name: Upload result
         if: always()
@@ -454,6 +459,8 @@ jobs:
           out.mkdir(exist_ok=True)
           (out / f"summary-{os.environ.get('GITHUB_RUN_ID', 'local')}.json").write_text(json.dumps(summary, indent=2))
           print(f"games={summary['games_total']} ok={summary['games_ok']} missing_segs={summary['segments_missing']}")
+          if summary["games_total"] == 0 or summary["games_ok"] < summary["games_total"]:
+              raise SystemExit("combine did not produce a finished overlay for every game")
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -118,6 +118,8 @@ def call_ollama(prompt: str, model: str, system: str = "") -> str:
     import urllib.request
 
     full_prompt = f"{system}\n\n{prompt}" if system else prompt
+    # 56 event verdicts measured ~3200 tokens. A 2048 cap truncates the JSON
+    # array, and the parser then reports that the response had no array.
     body = json.dumps(
         {
             "model": model,
@@ -125,7 +127,7 @@ def call_ollama(prompt: str, model: str, system: str = "") -> str:
             "stream": False,
             "think": False,
             "keep_alive": "30m",
-            "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 2048},
+            "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 8192},
         }
     ).encode()
     req = urllib.request.Request(
@@ -133,7 +135,13 @@ def call_ollama(prompt: str, model: str, system: str = "") -> str:
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=900) as resp:
-        return json.loads(resp.read())["response"]
+        payload = json.loads(resp.read())
+    text = payload.get("response") or ""
+    if payload.get("done_reason") == "length":
+        raise RuntimeError(
+            f"ollama output truncated after {len(text)} chars (done_reason=length)"
+        )
+    return text
 
 
 # OpenAI-compatible chat-completions providers. Each entry:
@@ -240,6 +248,7 @@ def call_cli(prompt: str, system: str | None = None) -> str:
 
 
 def extract_json_array(text: str) -> list[dict]:
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
     dec = json.JSONDecoder()
     pos = 0
     while True:
@@ -253,7 +262,8 @@ def extract_json_array(text: str) -> list[dict]:
         except json.JSONDecodeError:
             pass
         pos = idx + 1
-    raise ValueError("no JSON array in response")
+    snippet = (text or "").replace("\n", " ")[:180]
+    raise ValueError(f"no JSON array in response ({len(text or '')} chars): {snippet}")
 
 
 def call_backend(prompt: str, backend: str, model: str, system: str | None = None) -> str:
@@ -277,14 +287,20 @@ def verify_batch(rows: list[dict], backend: str, model: str) -> list[dict]:
         + context_for(rows, {})
         + "\n\nReturn the JSON array of verdicts only."
     )
-    text = call_backend(prompt, backend, model)
     try:
+        text = call_backend(prompt, backend, model)
         verdicts = extract_json_array(text)
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, json.JSONDecodeError, RuntimeError):
         # one retry asking for pure JSON
         retry = prompt + "\n\nIMPORTANT: output ONLY the raw JSON array, no prose."
-        text = call_backend(retry, backend, model)
-        verdicts = extract_json_array(text)
+        try:
+            text = call_backend(retry, backend, model)
+            verdicts = extract_json_array(text)
+        except (ValueError, json.JSONDecodeError, RuntimeError):
+            if len(rows) <= 1:
+                raise
+            mid = max(1, len(rows) // 2)
+            return verify_batch(rows[:mid], backend, model) + verify_batch(rows[mid:], backend, model)
     by_i = {v.get("i"): v for v in verdicts if isinstance(v, dict)}
     out = []
     for i, r in enumerate(rows):
@@ -370,6 +386,8 @@ def main() -> int:
     report_path = out.with_suffix(".report.json")
     report_path.write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
+    if stats.get("error"):
+        return 1
     return 0
 
 
