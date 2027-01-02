@@ -1,0 +1,52 @@
+{
+  "run_id": "53329336547",
+  "run_url": "https://github.com/emilyfehr99/nhl-10k-qc-actions/actions/runs/53329336547",
+  "games_total": 1,
+  "games_ok": 1,
+  "segments_missing": 0,
+  "games": [
+    {
+      "game": "p1i0",
+      "title": "Minnesota Wild @ Pittsburgh Penguins - NHL Regular Season - Full Game Replay - January 1, 2027",
+      "home": "PIT",
+      "away": "MIN",
+      "segments_total": 4,
+      "segments_missing": [],
+      "clips_found": 4,
+      "combined_ok": true,
+      "output": "p1i0_MIN_at_PIT_full_overlay.mp4",
+      "run_id": "53329336547",
+      "verification": {
+        "events": 120,
+        "verdicts": {
+          "keep": 110,
+          "reclassify": 4,
+          "drop": 6
+        },
+        "output": "events_verified.csv",
+        "model": "qwen3:1.7b",
+        "backend": "ollama"
+      },
+      "intel": {
+        "plays": 24,
+        "grades": {
+          "mean": 3.12,
+          "distribution": {
+            "1": 0,
+            "2": 7,
+            "3": 12,
+            "4": 0,
+            "5": 5
+          },
+          "key_moments": 23
+        },
+        "visual_audit": {
+          "audited": 0,
+          "verdicts": {},
+          "skipped": "backend ollama has no chat API"
+        }
+      }
+    }
+  ],
+  "ai_qc_notes": "unavailable: Expecting value: line 1 column 1 (char 0)"
+}
