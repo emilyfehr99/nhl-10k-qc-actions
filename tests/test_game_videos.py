@@ -70,6 +70,16 @@ def test_one_short_video_stays_one_file():
     assert not GV.should_combine(1)
 
 
+def test_a_full_period_window_is_split_into_finished_clips():
+    """A period is longer than one model job. 300-900 finished; a later retry was cancelled."""
+    windows = GV.clip_windows(420.0, 2460.4, 600)
+    assert windows[0] == (420, 1020)
+    assert windows[-1][1] == 2461
+    assert all(b - a <= 600 for a, b in windows)
+    assert all(b == nxt for (_, b), (nxt, _) in zip(windows, windows[1:]))
+    assert GV.should_combine(len(windows))
+
+
 def test_segment_length_grows_so_the_slate_fits():
     durations = [8311] * 14
     seg = GV.choose_segment_seconds(durations, cap=256, target=60)
@@ -85,6 +95,12 @@ def test_full_game_detects_every_fourth_frame_one_at_a_time():
     )
     assert cmd[cmd.index("--stride") + 1] == "4"
     assert cmd[cmd.index("--batch-size") + 1] == "1"
+
+
+def test_period_render_uses_the_qc_puck_size():
+    import inspect
+    src = inspect.getsource(GV.render_job)
+    assert "--puck-imgsz" in src and "960" in src
 
 
 def test_clip_frames_keep_grays_and_redecode_color():

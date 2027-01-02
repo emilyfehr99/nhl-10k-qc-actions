@@ -23,17 +23,17 @@ on:
         default: "480"
         type: string
       segment_seconds:
-        description: Model clip length for a full game. Clips are concatenated after.
+        description: Model clip length. A full game or a full period is split into clips of this length, then concatenated.
         required: true
         default: "600"
         type: string
       full_game:
-        description: Run the whole game. Off uses start/end as one clip.
+        description: Run the whole game. Off uses start/end. A window longer than segment_seconds is split into clips.
         required: true
         default: true
         type: boolean
       start:
-        description: Clip start seconds when full_game is off.
+        description: Clip start seconds when full_game is off. A full period is this window.
         required: false
         default: "300"
         type: string
@@ -82,7 +82,7 @@ on:
 jobs:
   list:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     outputs:
       segments: ${{ steps.games.outputs.segments }}
       games: ${{ steps.games.outputs.games }}

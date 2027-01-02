@@ -108,6 +108,27 @@ def segment_windows(duration: float, segment_s: int) -> list[tuple[int, int]]:
     return out
 
 
+def clip_windows(start: float, end: float, segment_s: int) -> list[tuple[int, int]]:
+    """Split one requested window into model clips of at most segment_s seconds.
+
+    A full NHL period is longer than one GitHub model job can finish reliably.
+    The 10-minute window 300-900 finished once in about 69 minutes, and a later
+    retry of that same window was cancelled by the runner mid-calibration.
+    """
+    a = int(math.floor(float(start)))
+    b = int(math.ceil(float(end)))
+    if b <= a:
+        return []
+    step = max(1, int(segment_s))
+    out = []
+    s = a
+    while s < b:
+        e = min(b, s + step)
+        out.append((s, e))
+        s = e
+    return out
+
+
 def choose_segment_seconds(durations: list[float], cap: int = MAX_JOBS, target: int = TARGET_SEGMENT) -> int:
     """Length of each model clip. Grows so the full slate still fits in one Actions matrix."""
     clean = [float(d) for d in durations if d and d > 0]
@@ -358,7 +379,14 @@ def build_plan(
         if full and j["duration"] > 0:
             windows = segment_windows(j["duration"], seg_s)
         elif start is not None or end is not None:
-            windows = [(start, end)]
+            a = 0.0 if start is None else float(start)
+            b = float(j["duration"]) if end is None and j["duration"] > 0 else end
+            if b is None:
+                windows = [(start, end)]
+            elif float(b) - float(a) > float(seg_s):
+                windows = clip_windows(a, b, seg_s)
+            else:
+                windows = [(start, end)]
         elif j["duration"] > 0:
             windows = segment_windows(j["duration"], seg_s)
         else:
@@ -536,6 +564,8 @@ def render_job(
         work_width=int(os.environ.get("QC_WORK_WIDTH", "960")),
     )
     cmd.append("--skip-sticks")
+    # Same puck size as QC. Fast mode otherwise caps the puck net at 640.
+    cmd += ["--puck-imgsz", "960", "--player-every", "1", "--puck-crop", "0"]
     env = dict(os.environ)
     env["HOCKEY_WEIGHTS_DIR"] = str(weights_dir())
     env["PYTHONUNBUFFERED"] = "1"
