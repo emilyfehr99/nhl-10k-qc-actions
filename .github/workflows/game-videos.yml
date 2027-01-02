@@ -128,13 +128,17 @@ jobs:
               f.write("games=" + json.dumps([g["key"] for g in plan["games"]]) + "\n")
           print(f"games={len(plan['games'])} segments={len(plan['segments'])}")
           PY
+          # Keep the log inside the workspace. An absolute /tmp path makes
+          # upload-artifact nest plan.json under home/runner/..., and combine
+          # then cannot open ./plan.json.
+          cp /tmp/video_pull_api.log video_pull_api.log || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: game-plan
           path: |
             plan.json
-            /tmp/video_pull_api.log
+            video_pull_api.log
           if-no-files-found: warn
           retention-days: 14
 
@@ -211,6 +215,7 @@ jobs:
             tail -n 160 /tmp/video_pull_api.log || true
             exit "$status"
           fi
+          cp /tmp/video_pull_api.log video_pull_api.log || true
       - name: Upload clip
         if: always()
         uses: actions/upload-artifact@v4
@@ -219,7 +224,7 @@ jobs:
           path: |
             nhl_10k_qc_overlays/*.mp4
             qc_events/**
-            /tmp/video_pull_api.log
+            video_pull_api.log
           if-no-files-found: warn
           retention-days: 14
 
