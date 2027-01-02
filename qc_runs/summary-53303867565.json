@@ -1,0 +1,9 @@
+{
+  "run_id": "53303867565",
+  "run_url": "https://github.com/emilyfehr99/nhl-10k-qc-actions/actions/runs/53303867565",
+  "games_total": 0,
+  "games_ok": 0,
+  "segments_missing": 0,
+  "games": [],
+  "ai_qc_notes": "unavailable: Expecting value: line 1 column 1 (char 0)"
+}
