@@ -1,0 +1,113 @@
+name: Verify-events Ollama probe
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Download the 56-event clip output
+        uses: actions/download-artifact@v4
+        with:
+          name: qc-events-p1i0
+          path: art
+          github-token: ${{ github.token }}
+          repository: emilyfehr99/nhl-10k-qc-actions
+          run-id: 53303867565
+      - name: Install Ollama
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          (OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve > /tmp/ollama.log 2>&1 &)
+          sleep 3
+          ollama pull qwen3:1.7b
+      - name: Measure old and new verify calls
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python - <<'PY'
+          import csv, json, urllib.request
+          from pathlib import Path
+          import hockey_research.claude_verify_events as CVE
+
+          rows = list(csv.DictReader(Path("art/events_all.csv").open()))
+          print(f"events={len(rows)}", flush=True)
+          prompt = (
+              "Verify these detected NHL events. Event list:\n\n"
+              + CVE.context_for(rows, {})
+              + "\n\nReturn the JSON array of verdicts only."
+          )
+          full = CVE.SYSTEM_PROMPT + "\n\n" + prompt
+
+          def generate(num_ctx, num_predict):
+              body = json.dumps({
+                  "model": "qwen3:1.7b",
+                  "prompt": full,
+                  "stream": False,
+                  "think": False,
+                  "options": {"temperature": 0, "num_ctx": num_ctx, "num_predict": num_predict},
+              }).encode()
+              req = urllib.request.Request(
+                  "http://localhost:11434/api/generate", data=body,
+                  headers={"Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=900) as resp:
+                  return json.loads(resp.read())
+
+          def summarize(label, payload):
+              text = payload.get("response") or ""
+              Path(f"{label}.txt").write_text(text)
+              parsed = None
+              err = ""
+              try:
+                  parsed = CVE.extract_json_array(text)
+              except Exception as exc:
+                  err = str(exc)
+              print(json.dumps({
+                  "label": label,
+                  "done_reason": payload.get("done_reason"),
+                  "prompt_eval_count": payload.get("prompt_eval_count"),
+                  "eval_count": payload.get("eval_count"),
+                  "response_chars": len(text),
+                  "parsed_verdicts": None if parsed is None else len(parsed),
+                  "parse_error": err,
+                  "response_head": text[:240],
+                  "response_tail": text[-240:],
+              }, indent=2), flush=True)
+
+          print("OLD cap", flush=True)
+          summarize("old_2048", generate(8192, 2048))
+          print("NEW cap", flush=True)
+          summarize("new_8192", generate(16384, 8192))
+
+          print("NEW verifier batches of 20", flush=True)
+          import subprocess, sys
+          proc = subprocess.run(
+              [sys.executable, "-m", "hockey_research.claude_verify_events",
+               "--events", "art/events_all.csv", "--backend", "ollama",
+               "--model", "qwen3:1.7b", "--batch-size", "20",
+               "--out", "events_verified.csv"],
+              text=True,
+          )
+          print(f"verifier_exit={proc.returncode}", flush=True)
+          raise SystemExit(proc.returncode)
+          PY
+      - name: Upload probe outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-probe
+          path: |
+            old_2048.txt
+            new_8192.txt
+            events_verified.csv
+            events_verified.report.json
+          if-no-files-found: warn
