@@ -14,6 +14,26 @@ def _raw(pts):
     return a[:, 1], a[:, 2], a[:, 0]
 
 
+def test_raw_observed_drops_bridge_scores_marked_observed():
+    """ANA@SJS 6382641432112 f922-f936: Viterbi bridge scores were marked observed.
+
+    Those pixels sit on the goal-post padding, not the puck. A bridge score is not
+    an in-net observation. A detector row with its own source stays.
+    """
+    pk = pd.DataFrame({
+        "t": [15.38, 15.42, 15.45],
+        "x_ft": [-92.9, -92.6, -86.8],
+        "y_ft": [-2.1, -2.0, 2.8],
+        "score": [0.45, 0.50, 0.99],
+        "observed": [True, True, True],
+    })
+    xs, ys, ts = EV._raw_observed(pk)
+    assert list(ts) == [15.45]
+    pk["source"] = ["detection", "bridge", "detection"]
+    xs, ys, ts = EV._raw_observed(pk)
+    assert list(ts) == [15.38, 15.45]
+
+
 def test_raw_observed_keeps_detections_cleaner_drops():
     # OTT@FLA 6382636383112: real in-net detections follow belief-filled samples; only observed rows count.
     pk = pd.DataFrame({

@@ -47,6 +47,38 @@ def test_flow_fill_stops_at_broken_flow_and_respects_max_steps():
     assert n2 == 2 and H2[3] is None
 
 
+def test_discontinuous_homography_is_replaced_by_flow_continuation():
+    """ANA@SJS 6382641432112: BA jumps 11 ft at f902 and 20 ft at f956.
+
+    Adjacent solves that stay with the camera continuation are kept. A solve that
+    jumps past the measured stable band is replaced by the flow H. The puck pixel
+    is not part of this gate.
+    """
+    from hockey_research.render_nhl_broadcast import _replace_discontinuous_homographies
+
+    # Pixel-to-feet map that passes validate_homography: +x projects right, +y down.
+    base = np.array([[0.06, 0.0, -640.0 * 0.06], [0.0, 0.10, -396.0 * 0.10], [0.0, 0.0, 1.0]])
+    jumped = base.copy()
+    jumped[0, 2] += 12.0
+    f_idx = [0, 2, 4, 6]
+    H = {0: base.copy(), 2: base.copy(), 4: jumped.copy(), 6: jumped.copy()}
+    meth = {f: "ba_ptz" for f in f_idx}
+    res = {f: None for f in f_idx}
+
+    def prop(Hp, ka, kb):
+        return base.copy()
+
+    n = _replace_discontinuous_homographies(
+        H, meth, res, f_idx, [(0, 4)], None, {}, (720, 1280), propagate=prop,
+    )
+    assert n == 2
+    assert meth[0] == "ba_ptz" and meth[2] == "ba_ptz"
+    assert meth[4] == "flow_cont" and meth[6] == "flow_cont"
+    assert abs(float(H[4][0, 2]) - float(base[0, 2])) < 1e-9
+    assert abs(float(H[6][0, 2]) - float(base[0, 2])) < 1e-9
+    assert abs(float(H[2][0, 2]) - float(base[0, 2])) < 1e-9
+
+
 def test_calib_stats_and_low_chunk_flag():
     import full_game as FG
 

@@ -315,7 +315,7 @@ def track_puck_viterbi(
     evidence (detector + 360° ice isolation + camera-compensated motion) and kinematic continuity
     across the entire shot.
     """
-    cols = ["frame", "px", "py", "x_ft", "y_ft", "score"]
+    cols = ["frame", "px", "py", "x_ft", "y_ft", "score", "observed", "source"]
     if cands_df is None or not len(cands_df) or not f_indices:
         return pd.DataFrame(columns=cols)
 
@@ -431,6 +431,10 @@ def track_puck_viterbi(
             "frame": a, "px": float(ca["px"]), "py": float(ca["py"]),
             "x_ft": float(ca.get("x_ft", np.nan)), "y_ft": float(ca.get("y_ft", np.nan)),
             "score": float(ca["score"]),
+            "observed": True,
+            "source": str(ca.get("source", "detection") or "detection")
+            if str(ca.get("source", "detection") or "detection") in ("detection", "body_remeasure")
+            else "detection",
         })
         ia, ib = idx_pos[a], idx_pos[b]
         gap = ib - ia - 1
@@ -470,6 +474,8 @@ def track_puck_viterbi(
                                 "frame": fm, "px": float(pxy[0]), "py": float(pxy[1]),
                                 "x_ft": float(pm[0]), "y_ft": float(pm[1]),
                                 "score": syn_sc,
+                                "observed": False,
+                                "source": "bridge",
                             })
                         except Exception:
                             pass
@@ -479,6 +485,10 @@ def track_puck_viterbi(
         "frame": known_f[-1], "px": float(cl["px"]), "py": float(cl["py"]),
         "x_ft": float(cl.get("x_ft", np.nan)), "y_ft": float(cl.get("y_ft", np.nan)),
         "score": float(cl["score"]),
+        "observed": True,
+        "source": str(cl.get("source", "detection") or "detection")
+        if str(cl.get("source", "detection") or "detection") in ("detection", "body_remeasure")
+        else "detection",
     })
     out = pd.DataFrame(rows).sort_values("frame").reset_index(drop=True)
     return out
@@ -553,7 +563,17 @@ def refine_puck_with_blade_occlusion(
     if len(pk) < 2:
         return pk_df
 
-    strong = pk[pk["score"].fillna(0) >= 0.42].copy() if "score" in pk.columns else pk.copy()
+    if "source" in pk.columns:
+        strong = pk[pk["source"].astype(str) == "detection"].copy()
+    elif "observed" in pk.columns:
+        strong = pk[pk["observed"].fillna(False).astype(bool)].copy()
+    elif "score" in pk.columns:
+        # Legacy rows: exact Viterbi bridge scores are not detections.
+        sc = pk["score"].fillna(0)
+        bridge = sc.isin([0.45, 0.50, 0.55])
+        strong = pk[(sc >= 0.42) & ~bridge].copy()
+    else:
+        strong = pk.copy()
     if len(strong) < 2:
         strong = pk
     new_rows = {int(r["frame"]): dict(r) for _, r in pk.iterrows()}
@@ -636,6 +656,7 @@ def refine_puck_with_blade_occlusion(
             if cur is None:
                 row = {
                     "frame": int(fidx), "x_ft": bx, "y_ft": by, "score": fill_sc, "t": t,
+                    "observed": False, "source": "blade_fill",
                 }
                 if np.isfinite(bpx) and np.isfinite(bpy):
                     row["px"], row["py"] = bpx, bpy
@@ -643,12 +664,13 @@ def refine_puck_with_blade_occlusion(
                     row["px"], row["py"] = np.nan, np.nan
                 new_rows[int(fidx)] = row
                 injected += 1
-            elif float(cur.get("score", 0.0)) < 0.42:
+            elif str(cur.get("source", "")) != "detection" and float(cur.get("score", 0.0)) < 0.42:
                 if math.hypot(float(cur["x_ft"]) - bx, float(cur["y_ft"]) - by) <= blade_max_d:
                     row = {
                         "frame": int(fidx), "x_ft": bx, "y_ft": by,
                         "score": max(fill_sc, float(cur.get("score", 0.0))),
                         "t": t,
+                        "observed": False, "source": "blade_fill",
                     }
                     if np.isfinite(bpx) and np.isfinite(bpy):
                         row["px"], row["py"] = bpx, bpy

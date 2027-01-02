@@ -126,7 +126,20 @@ def _raw_observed(pucks: pd.DataFrame, min_score: float = 0.12):
     if "observed" in p.columns:
         p = p[p["observed"].astype(str).str.lower() == "true"]
     if "score" in p.columns:
-        p = p[pd.to_numeric(p["score"], errors="coerce").fillna(1.0) >= min_score]
+        sc = pd.to_numeric(p["score"], errors="coerce")
+        p = p[sc.fillna(1.0) >= min_score]
+        # Viterbi writes gap fills at exactly 0.45, 0.50, and 0.55. Those rows are
+        # interpolations even when a later stage marks them observed. A detector or
+        # body measurement keeps its own source and stays eligible.
+        sc = pd.to_numeric(p["score"], errors="coerce")
+        bridge = sc.map(
+            lambda s: bool(np.isfinite(s) and any(abs(float(s) - b) < 1e-9 for b in (0.45, 0.50, 0.55)))
+        ).astype(bool)
+        if "source" in p.columns:
+            measured = p["source"].astype(str).isin(["detection", "body_remeasure"])
+            p = p.loc[~(bridge & ~measured)]
+        else:
+            p = p.loc[~bridge]
     p = p.dropna(subset=["x_ft", "y_ft", "t"]).sort_values("t")
     return p["x_ft"].to_numpy(float), p["y_ft"].to_numpy(float), p["t"].to_numpy(float)
 

@@ -38,6 +38,7 @@ import puck_crop as PCROP  # noqa: E402
 import scorebug as SB  # noqa: E402
 import rink_visibility as RV  # noqa: E402
 import puck_board as PBORD  # noqa: E402
+import puck_body as PBODY  # noqa: E402
 import systems as SYS  # noqa: E402
 
 # Fallback telemetry: every rescue path records what fired, where, and how much
@@ -79,14 +80,11 @@ def _apply_continuous_puck_belief(
         return pk_df
     if pk_df is None or not len(pk_df):
         return pk_df
-    # Strip prior belief fills so we re-propagate from real detections only
-    pk_seed = pk_df
-    if "observed" in pk_df.columns:
-        pk_seed = pk_df[pk_df["observed"].fillna(False) | (pk_df["score"].fillna(0) >= 0.65)].copy()
-    elif "puck_mode" in pk_df.columns:
-        pk_seed = pk_df[pk_df["score"].fillna(0) >= 0.65].copy()
-    if pk_seed is None or len(pk_seed) < 3:
-        pk_seed = pk_df
+    # Seed belief from direct detections only. Interpolated bridges and prior
+    # fills must not re-enter as observations, including on cache reuse.
+    pk_seed = PB.measurement_rows(pk_df)
+    if pk_seed is None or not len(pk_seed):
+        return pk_df
     try:
         agx = EV._infer_attack_nets(pl_df) if pl_df is not None and len(pl_df) else {}
     except Exception:
@@ -241,7 +239,7 @@ def _score_puck_candidate(gray, prev_warp_diff, next_warp_diff, px, py, raw_sc, 
     contrast = float(np.median(ring_vals)) - p_dark
     # Bypass strict dark-dot filter for: net mouth, moving dets, OR multi-model consensus (>=2 agree)
     # Consensus bypass recovers gaps where YOLO hits exist but ice-contrast filter killed them (e.g. 16-60, 650-664)
-    hi_conf_moving = (tag in ("ha", "pk", "pb", "v1", "v2", "hu") and raw_sc >= 0.28 and mot >= 12.0)
+    hi_conf_moving = (tag in ("ha", "pk", "pb", "v1", "v2", "hu", "dhv") and raw_sc >= 0.28 and mot >= 12.0)
     consensus = int(n_agree) >= 2
     strong_det = raw_sc >= 0.40  # strong single-model hit (gap 16-60 had ha@0.53 filtered by ice contrast)
     if not in_net_mouth and not hi_conf_moving and not consensus and not strong_det:
@@ -252,13 +250,167 @@ def _score_puck_candidate(gray, prev_warp_diff, next_warp_diff, px, py, raw_sc, 
     )
     # Data-driven tag weights from Malkin shot-window benchmark: ha highest recall, pb best airborne shot recall
     # v2 = Colab multi-teacher @1280 (prefer when present); pk/v1 = shipped Colab specialist
-    tag_w = {"ha": 1.45, "pk": 1.10, "v1": 1.10, "v2": 1.20, "pb": 1.25, "hu": 0.95}.get(tag, 0.85)
+    tag_w = {"ha": 1.45, "pk": 1.10, "v1": 1.10, "v2": 1.20, "pb": 1.25, "hu": 0.95, "dhv": 1.20}.get(tag, 0.85)
     ice_mul = 1.0 if (white_frac >= 0.55 or hi_conf_moving or in_net_mouth or consensus or strong_det) else 0.55
     det_term = tag_w * raw_sc * ice_mul
     unary = det_term + 0.70 * min(1.0, mot / 28.0) + 0.25 * white_frac - logo_pen
     if consensus:
         unary += 0.25
     return float(unary) if unary > 0.10 else None
+
+
+def _visible_puck_pixel(gray, px, py, boxes, H, pose, frame_hw):
+    """Keep a scored peak only when this frame shows a puck body at or beside it.
+
+    The returned pixel is measured on the current frame. Rink feet are recomputed
+    from that pixel. A peak with no visible puck body is not an observation.
+    """
+    body = PBODY.localize_observation(gray, px, py, boxes=boxes)
+    if body is None:
+        return None
+    u, v = float(body["u"]), float(body["v"])
+    x_ft, y_ft = np.nan, np.nan
+    if H is not None:
+        if pose is not None and RV.first_surface(pose, (u, v))["surface"] == "dasher":
+            return None
+        pt = RINK.image_to_feet(H, np.array([[u, v]]))[0]
+        if not EV._in_rink_bounds(pt[0], pt[1], margin=-0.3):
+            return None
+        if pose is not None and RV.classify_puck(pose, float(pt[0]), float(pt[1]))["visibility"] == RV.FULL:
+            return None
+        x_ft, y_ft = float(pt[0]), float(pt[1])
+    return u, v, x_ft, y_ft
+
+
+def _recover_missed_puck_bodies(cand_rows, shot_ks, f_indices, grays, boxes_per_k, h_map, pose_map, frame_hw):
+    """Look back and forward from a measured puck and remeasure the missed frame.
+
+    The puck keeps moving when the detector drops a frame. CHI f188 still shows
+    the puck, and the specialist peak there scored 0.258, below the 0.28 gate.
+    A neighboring observation only chooses where to look. The added pixel is the
+    body measured on the missed frame. A frame with no body stays empty.
+    A detector score below the 0.28 observation gate is not an anchor and does
+    not block that search. ANA@SJS 6382641432112 f812: the in-net puck scored
+    0.143, and the first anchor is f816, two processed frames later.
+    """
+    if not cand_rows or not shot_ks:
+        return cand_rows
+    frames = [int(f_indices[k]) for k in shot_ks]
+    k_of = {int(f_indices[k]): int(k) for k in shot_ks}
+    best = {}
+    for row in cand_rows:
+        frame = int(row["frame"])
+        if frame not in best or float(row["unary"]) > float(best[frame]["unary"]):
+            best[frame] = row
+    pos = {frame: (float(row["px"]), float(row["py"])) for frame, row in best.items()}
+    score = {frame: float(row["score"]) for frame, row in best.items()}
+    unary = {frame: float(row["unary"]) for frame, row in best.items()}
+
+    def anchored(frame):
+        return frame in best and float(score[frame]) >= 0.28
+
+    # ANA f812 is two processed frames before the f816 anchor. A farther miss
+    # stays empty: a recovered frame is not an anchor.
+    anchor_steps = 2
+
+    def nearest_anchor(i, direction):
+        for step in range(1, anchor_steps + 1):
+            j = i + direction * step
+            if j < 0 or j >= len(frames):
+                return None
+            if anchored(frames[j]):
+                return j
+        return None
+
+    def second_anchor(j, direction):
+        for step in range(1, anchor_steps + 1):
+            k = j + direction * step
+            if k < 0 or k >= len(frames):
+                return None
+            if anchored(frames[k]):
+                return k
+        return None
+
+    def predict_from_anchor(i, j, direction):
+        anchor_f, frame = frames[j], frames[i]
+        other = second_anchor(j, direction)
+        if other is not None:
+            dt = float(anchor_f - frames[other])
+            if dt != 0:
+                scale = float(frame - anchor_f) / dt
+                return (
+                    pos[anchor_f][0] + scale * (pos[anchor_f][0] - pos[frames[other]][0]),
+                    pos[anchor_f][1] + scale * (pos[anchor_f][1] - pos[frames[other]][1]),
+                )
+        return pos[anchor_f][0], pos[anchor_f][1]
+
+    # A detection chooses the search center. The added pixel is measured on the
+    # missed frame. Recovered frames are not anchors, so a miss cannot chain.
+    recovered = []
+    for i, frame in enumerate(frames):
+        if anchored(frame):
+            continue
+        prev_j = nearest_anchor(i, -1)
+        next_j = nearest_anchor(i, 1)
+        if prev_j is not None and next_j is not None:
+            prev_f, next_f = frames[prev_j], frames[next_j]
+            span = float(next_f - prev_f)
+            if span <= 0:
+                continue
+            alpha = float(frame - prev_f) / span
+            u = pos[prev_f][0] + alpha * (pos[next_f][0] - pos[prev_f][0])
+            v = pos[prev_f][1] + alpha * (pos[next_f][1] - pos[prev_f][1])
+            anchor_score = min(float(score[prev_f]), float(score[next_f]))
+            anchor_unary = min(float(unary[prev_f]), float(unary[next_f]))
+        elif prev_j is not None:
+            prev_f = frames[prev_j]
+            u, v = predict_from_anchor(i, prev_j, -1)
+            anchor_score = float(score[prev_f])
+            anchor_unary = float(unary[prev_f])
+        elif next_j is not None:
+            next_f = frames[next_j]
+            u, v = predict_from_anchor(i, next_j, 1)
+            anchor_score = float(score[next_f])
+            anchor_unary = float(unary[next_f])
+        else:
+            continue
+        k = k_of[frame]
+        h_cur = h_map.get(frame)
+        pose = None
+        if h_cur is not None:
+            pose = (pose_map or {}).get(frame)
+            if pose is None:
+                pose = RV.pose_for_frame(h_cur, frame_hw)
+        body = PBODY.remeasure_predicted_puck(grays[k], u, v, boxes=boxes_per_k[k])
+        if body is None:
+            continue
+        pu, pv = float(body["u"]), float(body["v"])
+        if float(np.hypot(pu - u, pv - v)) > PBODY.SNAP_RADIUS_PX:
+            continue
+        x_ft, y_ft = np.nan, np.nan
+        if h_cur is not None:
+            if pose is not None and RV.first_surface(pose, (pu, pv))["surface"] == "dasher":
+                continue
+            pt = RINK.image_to_feet(h_cur, np.array([[pu, pv]]))[0]
+            if not EV._in_rink_bounds(pt[0], pt[1], margin=-0.3):
+                continue
+            if pose is not None and RV.classify_puck(pose, float(pt[0]), float(pt[1]))["visibility"] == RV.FULL:
+                continue
+            x_ft, y_ft = float(pt[0]), float(pt[1])
+        recovered.append({
+            "frame": frame, "px": pu, "py": pv, "x_ft": x_ft, "y_ft": y_ft,
+            "score": anchor_score,
+            "unary": anchor_unary,
+            "source": PBODY.BODY_REMEASURE_SOURCE,
+        })
+    if recovered:
+        print(f"PUCK_REMEASURE added={len(recovered)}", flush=True)
+    recovered_frames = {int(row["frame"]) for row in recovered}
+    kept = [
+        row for row in cand_rows
+        if not (int(row["frame"]) in recovered_frames and float(row["score"]) < 0.28)
+    ]
+    return kept + recovered
 
 
 def _calib_frame_records(f_indices, shots, H_map, res_map, h_method, ba_pose, frame_hw) -> dict:
@@ -443,6 +595,75 @@ def _flow_fill_shot(H_map, h_method, res_map, f_indices, sa, sb, grays, boxes_pe
     return n
 
 
+# ANA@SJS 6382641432112 shot 0: adjacent solves agree with optical-flow continuation
+# within 3.0 ft, then the camera map jumps 11 ft at f902 and 20 ft at f956.
+# A solve that disagrees with that continuation past the stable band is a different
+# camera. The replacement changes H only. Puck pixels stay the measured pixels.
+H_CONT_MAX_FT = 4.0
+_H_CONT_PTS = np.array(
+    [[320.0, 280.0], [640.0, 360.0], [960.0, 320.0],
+     [400.0, 500.0], [800.0, 520.0], [640.0, 396.0]],
+    dtype=np.float64,
+)
+
+
+def _homography_disagreement_ft(Ha: np.ndarray | None, Hb: np.ndarray | None) -> float:
+    """Median rink-plane separation of fixed image points under two image-to-feet maps."""
+    if Ha is None or Hb is None:
+        return float("inf")
+    pa = RINK.image_to_feet(Ha, _H_CONT_PTS)
+    pb = RINK.image_to_feet(Hb, _H_CONT_PTS)
+    d = np.hypot(pa[:, 0] - pb[:, 0], pa[:, 1] - pb[:, 1])
+    if not np.isfinite(d).all():
+        return float("inf")
+    return float(np.median(d))
+
+
+def _replace_discontinuous_homographies(
+    H_map, h_method, res_map, f_indices, shots, grays, boxes_per_k, frame_hw,
+    max_steps: int = FLOW_FILL_MAX_STEPS, max_disagree_ft: float = H_CONT_MAX_FT,
+    propagate=None,
+) -> int:
+    """Replace a frame H that jumps off the optical-flow continuation of the previous kept H.
+
+    Adjacent broadcast frames are one camera. Ice points cannot jump by the measured
+    break. Returns the number of frames replaced or filled.
+    """
+    step_fn = propagate or (lambda H, ka, kb: _of_chain_H(H, grays, ka, kb, boxes_per_k, frame_hw))
+    n = 0
+    for sa, sb in shots:
+        prev_k = None
+        prev_H = None
+        steps = 0
+        for k in range(sa, sb):
+            fidx = int(f_indices[k])
+            H = H_map.get(fidx)
+            if prev_H is None or steps >= max_steps:
+                if H is not None:
+                    prev_k, prev_H, steps = k, H, 0
+                else:
+                    prev_k, prev_H, steps = None, None, 0
+                continue
+            Hf = step_fn(prev_H, prev_k, k)
+            if Hf is None or not RINK.validate_homography(Hf, frame_hw):
+                if H is not None:
+                    prev_k, prev_H, steps = k, H, 0
+                else:
+                    prev_k, prev_H, steps = None, None, 0
+                continue
+            disagree = _homography_disagreement_ft(H, Hf) if H is not None else float("inf")
+            if H is None or disagree > max_disagree_ft:
+                H_map[fidx] = Hf
+                h_method[fidx] = "flow_cont"
+                res_map[fidx] = 2.3
+                prev_k, prev_H = k, Hf
+                steps += 1
+                n += 1
+            else:
+                prev_k, prev_H, steps = k, H, 0
+    return n
+
+
 def _cluster_puck_dets(dets: list[tuple], radius_px: float = 22.0) -> list[tuple]:
     """NMS-style multi-model clustering: merge dets within radius_px, keep max score + consensus count."""
     if not dets:
@@ -584,6 +805,46 @@ def _best_puck_px(dets: list | None) -> tuple[float, float, float] | None:
     return (float(best[0]), float(best[1]), float(best[2])) if best[2] >= 0.15 else None
 
 
+def _net_region_scoring_team(
+    players: list,
+    nx: float,
+    ny: float,
+    home_c,
+    away_c,
+    L_mid: float,
+    amb: float,
+    vote_r: float,
+) -> str | None:
+    """The crease goalie defends the net. The goal belongs to the other team.
+
+    PIT f2084 is a replay with the puck in the net. The only crease goalie is
+    HOME, 113 px from the net. Skaters within the old vote radius split 1-1,
+    and the emitted goal was assigned to HOME, the defending team.
+    """
+    import rink_tracker as RT
+
+    defend: str | None = None
+    for p in players:
+        if int(p.get("role_cid", -1)) != 3:
+            continue
+        dist = math.hypot(float(p["foot_x_px"]) - nx, float(p["foot_y_px"]) - ny)
+        if dist > vote_r:
+            continue
+        team = RT._lab_team_from_centers(
+            float(p["L"]), float(p["a"]), float(p["b_lab"]),
+            home_c, away_c, L_mid, amb,
+        )
+        if team not in ("HOME", "AWAY"):
+            continue
+        if defend is None:
+            defend = team
+        elif defend != team:
+            return None
+    if defend is None:
+        return None
+    return "AWAY" if defend == "HOME" else "HOME"
+
+
 def _synthesize_net_region_goals(
     events_df: pd.DataFrame,
     shots: list,
@@ -610,13 +871,11 @@ def _synthesize_net_region_goals(
 
     Conservative gates: shot must be ~fully uncalibrated, net must be confirmed
     by a nearby GoalZone mask, puck must approach from outside and persist near
-    the net, and a Lab-classified skater majority near the net supplies the team.
+    the net, and the crease goalie identifies the defending team.
     Emits at most ONE synthesized GOAL (plus a paired SHOT_ATTEMPT) per clip —
     replays can show the same goal twice, and live-detected goals suppress this
     path entirely at the call site.
     """
-    import rink_tracker as RT
-
     if home_c is None or away_c is None or L_mid is None or amb is None:
         return []
     if "event" in events_df.columns and bool((events_df["event"] == "GOAL").any()):
@@ -713,25 +972,12 @@ def _synthesize_net_region_goals(
                 if d < R_IN:
                     far = [hd for _ht, hd in hist[:-1] if hd > R_APPROACH]
                     if len(hist) >= 3 and far:
-                        # team vote: skaters near net, Lab-classified
-                        votes: dict[str, int] = {}
-                        near: list[tuple[float, str]] = []
-                        for p in raw_players_per_k.get(k, []):
-                            if p.get("role_cid") != 4:
-                                continue
-                            pd_ = math.hypot(p["foot_x_px"] - nx, p["foot_y_px"] - ny)
-                            if pd_ > VOTE_R:
-                                continue
-                            tm = RT._lab_team_from_centers(
-                                float(p["L"]), float(p["a"]), float(p["b_lab"]),
-                                home_c, away_c, L_mid, amb,
-                            )
-                            if tm in ("HOME", "AWAY"):
-                                votes[tm] = votes.get(tm, 0) + 1
-                                near.append((pd_, tm))
-                        if not votes:
+                        team = _net_region_scoring_team(
+                            raw_players_per_k.get(k, []),
+                            nx, ny, home_c, away_c, L_mid, amb, VOTE_R,
+                        )
+                        if team is None:
                             continue
-                        team = max(votes.items(), key=lambda kv: kv[1])[0]
                         entry = {
                             "t": t, "k": k, "frame": int(f_indices[k]),
                             "net_xy": (nx, ny), "team": team,
@@ -821,6 +1067,8 @@ def main() -> None:
     ap.add_argument("--scorebug", type=int, default=0, help="Diagnostics only: log scorebug score changes vs detected GOALs (never edits events)")
     ap.add_argument("--puck-crop", type=int, default=0,
                     help="Puck specialist on a tracked NxN native-res window (full frame only to acquire/refresh). 0 = off.")
+    ap.add_argument("--dhv", action="store_true",
+                    help="Use DeepHockeyVision camera, puck peaks, and person detections. Hidden-puck estimates stay inferred.")
     args = ap.parse_args()
     if not torch.cuda.is_available():
         cv2.setNumThreads(1)
@@ -1133,6 +1381,38 @@ def main() -> None:
         print(f"PUCK_TIME total={time.perf_counter() - t_puck0:.1f}s blade_model={pb_time[0]:.1f}s frames={len(pk_eligible_ks)} "
               f"pk_hit={sum(1 for k_ in pk_eligible_ks if any(d_[3] == pk_tag for d_ in raw_puck_dets[k_]))} "
               f"crop={'off' if crop_tracker is None else crop_tracker.stats}", flush=True)
+
+        if args.dhv:
+            import dhv_detect as DHV
+            dhv_dev = os.environ.get("DEEPHOCKEYVISION_DEVICE") or dev
+            dhv_puck = DHV.VisiblePuckDetector(device=dhv_dev)
+            dhv_cap = cv2.VideoCapture(args.video)
+            dhv_rows = []
+            dhv_hit = 0
+            t_dhv = time.perf_counter()
+            sx = float(fw) / float(src_w)
+            sy = float(fh) / float(src_h)
+            for k in pk_eligible_ks:
+                fidx = int(f_indices[k])
+                rec = dhv_puck.detect_stack(DHV.native_puck_stack(dhv_cap, fidx))
+                rec["frame"] = fidx
+                rec["k"] = int(k)
+                dhv_rows.append(rec)
+                added = 0
+                for peak in rec["peaks"]:
+                    if not DHV.visible_puck_observation(peak):
+                        continue
+                    raw_puck_dets[k].append((float(peak["u"]) * sx, float(peak["v"]) * sy, float(peak["score"]), "dhv"))
+                    added += 1
+                if added:
+                    dhv_hit += 1
+            dhv_cap.release()
+            (cache / "dhv_puck.json").write_text(json.dumps(dhv_rows, default=str))
+            print(
+                f"DHV_PUCK frames={len(dhv_rows)} frames_with_peaks={dhv_hit} "
+                f"time={time.perf_counter() - t_dhv:.1f}s device={dhv_dev}",
+                flush=True,
+            )
 
         # Track-level skater-only team classification in luminance-weighted Lab space [2.2*L, a, b]
         # Fit strictly on isolated skaters (role_cid == 4, excluding goalies & refs!) from live Shot 0
@@ -1593,6 +1873,168 @@ def main() -> None:
                 frames=dict(methods),
             )
 
+        if args.dhv:
+            import dhv_detect as DHV
+            dhv_dev = os.environ.get("DEEPHOCKEYVISION_DEVICE") or "cpu"
+            solver = DHV.CameraSolver(device=dhv_dev, home=args.home)
+            dhv_cam_rows = []
+            replaced = 0
+            t_cam = time.perf_counter()
+            # Keyframe solve, then keep the solved H. Frames between keyframes keep
+            # the current pipeline H unless the keyframe solve is accepted.
+            key_ks = []
+            for sa, sb in shots:
+                if sb - sa < 8:
+                    continue
+                for k in range(sa, sb):
+                    if (k - sa) % max(1, seg_every) == 0 or k == sa or k == sb - 1:
+                        key_ks.append(k)
+            solved = {}
+            shot_start = {sa for sa, sb in shots if sb - sa >= 8}
+            for k, fr in clip.frames_at(key_ks):
+                if k in shot_start:
+                    solver._prev = None
+                rec = solver.solve(fr)
+                rec["frame"] = int(f_indices[k])
+                rec["k"] = int(k)
+                dhv_cam_rows.append({kk: rec[kk] for kk in rec if kk != "H_image_to_rink_inches"})
+                if rec["accepted"] and rec["H_image_to_feet"] is not None:
+                    H = np.asarray(rec["H_image_to_feet"], dtype=np.float64)
+                    if RINK.validate_homography(H, (fh, fw)):
+                        solved[k] = H
+            for sa, sb in shots:
+                solver._prev = None
+                last_k, last_H = None, None
+                for k in range(sa, sb):
+                    fidx = int(f_indices[k])
+                    if k in solved:
+                        H_i2f_map[fidx] = solved[k]
+                        h_method[fidx] = "dhv_camera"
+                        replaced += 1
+                        last_k, last_H = k, solved[k]
+                        continue
+                    if last_H is None:
+                        continue
+                    H_step = _of_chain_H(last_H, grays, last_k, k, p_boxes_per_k, (fh, fw))
+                    if H_step is not None and RINK.validate_homography(H_step, (fh, fw)):
+                        H_i2f_map[fidx] = H_step
+                        h_method[fidx] = "dhv_camera_flow"
+                        replaced += 1
+                        last_k, last_H = k, H_step
+            (cache / "dhv_camera.json").write_text(json.dumps(dhv_cam_rows, default=str))
+            print(
+                f"DHV_CAMERA keyframes={len(dhv_cam_rows)} accepted={sum(1 for r in dhv_cam_rows if r.get('accepted'))} "
+                f"replaced={replaced} time={time.perf_counter() - t_cam:.1f}s device={dhv_dev}",
+                flush=True,
+            )
+
+            person = DHV.PersonDetector(device=dhv_dev)
+            crops = DHV.CropModels(device=dhv_dev)
+            ground = DHV.GroundPointDetector(device=dhv_dev)
+            dhv_people_rows = []
+            added_people = 0
+            refined_feet = 0
+            t_people = time.perf_counter()
+            for k, fr in clip.frames_at(list(range(N))):
+                people = crops.annotate(fr, person.detect(fr))
+                H = H_i2f_map.get(int(f_indices[k]))
+                if H is not None and people:
+                    refined = ground.refine(fr, people, H)
+                    fh_i, fw_i = fr.shape[:2]
+                    for person_row, point in zip(people, refined):
+                        uv = [float(point.get("u_model", point["u"])), float(point.get("v_model", point["v"]))]
+                        sigma = point.get("sigma_px") or [1e9, 1e9]
+                        person_row["ground_sigma_px"] = [float(sigma[0]), float(sigma[1])]
+                        # CHI f184 ground points landed on ice below the skates.
+                        # #25 current foot was on the skate and the DHV point was not.
+                        # Keep the measured ground point on the person row only.
+                        if (
+                            0.0 <= uv[0] < fw_i and 0.0 <= uv[1] < fh_i
+                            and max(float(sigma[0]), float(sigma[1])) <= 20.0
+                        ):
+                            person_row["ground_uv"] = uv
+                            person_row["ground_state"] = "DIRECT_OBSERVATION"
+                        else:
+                            person_row["ground_state"] = "UNLOCALIZABLE"
+                existing = raw_players_per_k.get(k) or []
+                exist_boxes = np.array([[p["x1"], p["y1"], p["x2"], p["y2"]] for p in existing], dtype=np.float64) if existing else np.zeros((0, 4))
+                for person_row in people:
+                    if person_row["role"] == "not_on_ice":
+                        continue
+                    box = np.asarray(person_row["bbox"], dtype=np.float64)
+                    match = None
+                    if len(exist_boxes):
+                        ious = [_iou_max(box, exist_boxes[j:j + 1]) for j in range(len(exist_boxes))]
+                        j = int(np.argmax(ious))
+                        if ious[j] >= 0.30:
+                            match = existing[j]
+                    if match is not None:
+                        match["dhv_role"] = person_row["role"]
+                        if person_row.get("number") is not None:
+                            match["jersey_number"] = int(person_row["number"])
+                    elif match is None:
+                        role_cid = 6 if person_row["role"] == "ref" else 4
+                        fx = 0.5 * (box[0] + box[2])
+                        fy = float(box[3] - 0.04 * (box[3] - box[1]))
+                        lab = _crop_lab(fr, box[0], box[1], box[2], box[3], 0.30, 0.70, 0.22, 0.48)
+                        if role_cid == 6:
+                            team = "REF"
+                        else:
+                            d_home = float(np.linalg.norm(np.array([2.2 * lab[0], lab[1], lab[2]]) - home_c))
+                            d_away = float(np.linalg.norm(np.array([2.2 * lab[0], lab[1], lab[2]]) - away_c))
+                            team = "HOME" if d_home <= d_away else "AWAY"
+                        shot_idx = next((si for si, (sa, sb) in enumerate(shots) if sa <= k < sb), 0)
+                        raw_players_per_k.setdefault(k, []).append({
+                            "frame": int(f_indices[k]), "t": float(f_indices[k]) / fps_in,
+                            "track_id": int(next_synthetic_tid), "role_cid": role_cid,
+                            "shot_idx": int(shot_idx), "team": team,
+                            "x1": float(box[0]), "y1": float(box[1]), "x2": float(box[2]), "y2": float(box[3]),
+                            "foot_x_px": fx, "foot_y_px": fy,
+                            "L": float(lab[0]), "a": float(lab[1]), "b_lab": float(lab[2]),
+                            "L_up": float(lab[0]), "a_up": float(lab[1]), "b_up": float(lab[2]),
+                            "max_iou": 0.0, "dhv_role": person_row["role"],
+                            "jersey_number": person_row.get("number"),
+                        })
+                        next_synthetic_tid += 1
+                        added_people += 1
+                        new_box = np.array([[box[0], box[1], box[2], box[3]]], dtype=np.float64)
+                        prev_boxes = p_boxes_per_k.get(k)
+                        if prev_boxes is None or len(prev_boxes) == 0:
+                            p_boxes_per_k[k] = new_box
+                        else:
+                            p_boxes_per_k[k] = np.vstack([np.asarray(prev_boxes, dtype=np.float64), new_box])
+                kept_dets = []
+                for det in raw_puck_dets.get(k, []):
+                    if det[3] != "dhv":
+                        kept_dets.append(det)
+                        continue
+                    inside_player = False
+                    for person_row in people:
+                        if person_row["role"] == "not_on_ice":
+                            continue
+                        x1, y1, x2, y2 = person_row["bbox"]
+                        bw, bh = x2 - x1, y2 - y1
+                        if (x1 + 0.16 * bw < det[0] < x2 - 0.16 * bw) and (y1 + 0.04 * bh < det[1] < y2 - 0.12 * bh):
+                            inside_player = True
+                            break
+                    if not inside_player:
+                        kept_dets.append(det)
+                raw_puck_dets[k] = kept_dets
+                dhv_people_rows.append({"frame": int(f_indices[k]), "people": people})
+            (cache / "dhv_players.json").write_text(json.dumps(dhv_people_rows, default=str))
+            print(
+                f"DHV_PLAYERS frames={len(dhv_people_rows)} added={added_people} refined_feet={refined_feet} "
+                f"time={time.perf_counter() - t_people:.1f}s",
+                flush=True,
+            )
+
+        n_cont = _replace_discontinuous_homographies(
+            H_i2f_map, h_method, res_map, f_indices, shots, grays, p_boxes_per_k, (fh, fw),
+        )
+        if n_cont:
+            print(f"H_CONTINUITY replaced={n_cont}", flush=True)
+            _fb("h_continuity", replaced=int(n_cont))
+
         pose_map = _poses_for_frames(f_indices, shots, H_i2f_map, ba_pose, (fh, fw))
 
         # Viterbi puck tracker
@@ -1656,11 +2098,21 @@ def main() -> None:
                     )
                     if u_sc is None:
                         continue
+                    seen = _visible_puck_pixel(
+                        grays[k], px, py, p_boxes_per_k[k], H_cur,
+                        pose_cache.get(fidx) if H_cur is not None else None, (fh, fw),
+                    )
+                    if seen is None:
+                        continue
+                    px, py, x_ft, y_ft = seen
                     if n_agree >= 2:
                         u_sc += 0.40 * (n_agree - 1)
                         sc = min(0.99, sc + 0.18 * (n_agree - 1))
-                    cand_rows.append({"frame": fidx, "px": px, "py": py, "x_ft": x_ft, "y_ft": y_ft, "score": sc, "unary": u_sc})
+                    cand_rows.append({"frame": fidx, "px": px, "py": py, "x_ft": x_ft, "y_ft": y_ft, "score": sc, "unary": u_sc, "source": "detection"})
 
+            cand_rows = _recover_missed_puck_bodies(
+                cand_rows, list(range(sa, sb)), f_indices, grays, p_boxes_per_k, H_i2f_map, pose_map, (fh, fw),
+            )
             puck_dfs.append(RM.track_puck_viterbi(pd.DataFrame(cand_rows), shot_fidx, H_i2f_map, fps=fps_out))
 
         pk_df = pd.concat(puck_dfs, ignore_index=True) if puck_dfs else pd.DataFrame(columns=["frame", "px", "py", "x_ft", "y_ft", "score"])
@@ -1802,10 +2254,22 @@ def main() -> None:
                     )
                     if u_sc is None:
                         continue
+                    seen = _visible_puck_pixel(
+                        grays_rt[k], px_v, py_v, p_boxes_v, H_cur @ S_v2h,
+                        None, (fh, fw),
+                    )
+                    if seen is None:
+                        continue
+                    px_v, py_v, _x_seen, _y_seen = seen
+                    px_h, py_h = px_v * sx_h, py_v * sy_h
+                    pt = RINK.image_to_feet(H_cur, np.array([[px_h, py_h]]))[0]
+                    if not EV._in_rink_bounds(pt[0], pt[1], margin=-0.3):
+                        continue
+                    x_ft, y_ft = float(pt[0]), float(pt[1])
                     if n_agree >= 2:
                         u_sc += 0.40 * (n_agree - 1)
                         sc = min(0.99, sc + 0.18 * (n_agree - 1))
-                    cand_rows_rt.append({"frame": fidx, "px": px_h, "py": py_h, "x_ft": x_ft, "y_ft": y_ft, "score": sc, "unary": u_sc})
+                    cand_rows_rt.append({"frame": fidx, "px": px_h, "py": py_h, "x_ft": x_ft, "y_ft": y_ft, "score": sc, "unary": u_sc, "source": "detection"})
             shot_fidx = [f_indices[k] for k in cal_ks]
             puck_dfs_rt.append(RM.track_puck_viterbi(pd.DataFrame(cand_rows_rt), shot_fidx, H_i2f_map, fps=fps_out))
         if puck_dfs_rt:

@@ -42,6 +42,111 @@ except Exception:  # pragma: no cover
         "mht_min_leave_ft": 16.0,
     }
 
+# Viterbi gap fills are written at these exact scores. They are interpolations,
+# not detector measurements, even when a later stage copies the row forward.
+BRIDGE_SCORES = (0.45, 0.50, 0.55)
+NON_DETECTION_SOURCES = {"bridge", "blade_fill", "belief", "inferred", "dhv_scene", "dhv_entity"}
+
+
+def _truthy(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1", "yes")
+    if v is None:
+        return False
+    try:
+        if isinstance(v, float) and np.isnan(v):
+            return False
+    except TypeError:
+        pass
+    return bool(v)
+
+
+def is_bridge_score(score) -> bool:
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return False
+    return any(abs(s - b) < 1e-9 for b in BRIDGE_SCORES)
+
+
+def is_direct_observation(row) -> bool:
+    """True only when this row is a current-frame detector measurement.
+
+    A predicted, interpolated, or blade-filled coordinate is not an observation,
+    even if an earlier stage labeled it observed or gave it a detector-like score.
+    """
+    if row is None:
+        return False
+    get = row.get if hasattr(row, "get") else lambda k, d=None: row[k] if k in row else d
+    source = str(get("source", "") or "")
+    if source in NON_DETECTION_SOURCES:
+        return False
+    if "observed" in row and get("observed") is not None and not (
+        isinstance(get("observed"), float) and np.isnan(get("observed"))
+    ):
+        if not _truthy(get("observed")):
+            return False
+    x, y = get("x_ft", np.nan), get("y_ft", np.nan)
+    try:
+        if not (np.isfinite(float(x)) and np.isfinite(float(y))):
+            return False
+    except (TypeError, ValueError):
+        return False
+    try:
+        score = float(get("score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    # Keep the existing observation gate. Provenance decides whether a row is a
+    # measurement; the score gate decides whether that measurement is strong
+    # enough to update the track. This does not lower the prior 0.28 floor.
+    if score < 0.28:
+        return False
+    if source in ("detection", "body_remeasure"):
+        return True
+    # Legacy rows have no source. Exact Viterbi bridge scores are interpolations.
+    if is_bridge_score(score):
+        return False
+    if "observed" in row and _truthy(get("observed")):
+        return True
+    return score >= 0.28
+
+
+def direct_observation_rows(pk_df: pd.DataFrame) -> pd.DataFrame:
+    if pk_df is None or not len(pk_df):
+        return pk_df
+    mask = [is_direct_observation(r) for _, r in pk_df.iterrows()]
+    return pk_df.loc[mask].copy()
+
+
+def is_measurement_row(row) -> bool:
+    """Detector row, including a weak hit that is not strong enough to observe."""
+    if row is None:
+        return False
+    get = row.get if hasattr(row, "get") else lambda k, d=None: row[k] if k in row else d
+    source = str(get("source", "") or "")
+    if source in NON_DETECTION_SOURCES or is_bridge_score(get("score", 0.0)) and source not in ("detection", "body_remeasure"):
+        return False
+    if source in ("detection", "body_remeasure"):
+        return True
+    if "observed" in row and get("observed") is not None and not _truthy(get("observed")):
+        # An explicit unobserved non-bridge row is a fill, not a measurement.
+        if "source" in row or abs(float(get("score", 0.0) or 0.0) - 0.60) < 1e-9:
+            return False
+    try:
+        return np.isfinite(float(get("x_ft", np.nan))) and np.isfinite(float(get("y_ft", np.nan)))
+    except (TypeError, ValueError):
+        return False
+
+
+def measurement_rows(pk_df: pd.DataFrame) -> pd.DataFrame:
+    """Rows belief may use as a timeline seed. Weak detections stay in the span
+    but do not become observations unless they pass the observation gate."""
+    if pk_df is None or not len(pk_df):
+        return pk_df
+    mask = [is_measurement_row(r) for _, r in pk_df.iterrows()]
+    return pk_df.loc[mask].copy()
+
+
 # NHL rink (feet)
 BOARD_Y = 42.5
 GOAL_X = 89.0
@@ -2402,7 +2507,13 @@ def run_puck_belief(
     if "t" not in pk.columns:
         pk["t"] = pk["frame"].astype(float) / fps
     pk = pk.sort_values("frame").drop_duplicates("frame")
-    obs_by_f = {int(r["frame"]): r for _, r in pk.iterrows()}
+    # Interpolated and filled rows may share the timeline, but they are not
+    # measurements. Only a direct detection updates the belief as an observation.
+    obs_by_f = {
+        int(r["frame"]): r
+        for _, r in pk.iterrows()
+        if is_direct_observation(r)
+    }
 
     # Frame timeline: union of puck + player frames in range
     f0 = int(pk["frame"].min())
@@ -2526,7 +2637,7 @@ def run_puck_belief(
         px_obs = py_obs = float("nan")
         if obs is not None:
             sc = float(obs.get("score", 0.0) or 0.0)
-            if sc >= 0.28 and np.isfinite(obs["x_ft"]) and np.isfinite(obs["y_ft"]):
+            if is_direct_observation(obs) and sc >= 0.28 and np.isfinite(obs["x_ft"]) and np.isfinite(obs["y_ft"]):
                 st = _apply_observation(st, float(obs["x_ft"]), float(obs["y_ft"]), sc, dt)
                 has_obs = st.observed
                 if has_obs and "px" in obs and np.isfinite(obs.get("px", np.nan)):
@@ -2574,15 +2685,18 @@ def run_puck_belief(
 
 
 def merge_belief_with_detections(pk_det: pd.DataFrame, pk_belief: pd.DataFrame) -> pd.DataFrame:
-    """Prefer strong detections; use belief rows everywhere else (continuous track)."""
+    """Export a direct detection as the observed puck. Belief fills stay unobserved."""
     if pk_belief is None or not len(pk_belief):
         return pk_det
     if pk_det is None or not len(pk_det):
-        return pk_belief
+        out = pk_belief.copy()
+        if "observed" in out.columns:
+            out["observed"] = False
+        return out
     det = {
         int(r["frame"]): r
         for _, r in pk_det.dropna(subset=["x_ft", "y_ft"]).iterrows()
-        if float(r.get("score", 0) or 0) >= 0.42
+        if is_direct_observation(r)
     }
     rows = []
     for _, r in pk_belief.iterrows():
@@ -2597,9 +2711,21 @@ def merge_belief_with_detections(pk_det: pd.DataFrame, pk_belief: pd.DataFrame) 
                 row["px"] = float(d["px"])
                 row["py"] = float(d["py"])
             row["observed"] = True
+            # A body remeasure was measured on this frame. Keep that provenance.
+            src = str(d.get("source", "") or "")
+            row["source"] = "body_remeasure" if src == "body_remeasure" else "detection"
+            row["track_state"] = "DIRECT_OBSERVATION"
             rows.append(row)
         else:
-            rows.append(dict(r))
+            row = dict(r)
+            row["observed"] = False
+            if str(row.get("source", "") or "") == "detection":
+                row["source"] = "belief"
+            elif not row.get("source"):
+                row["source"] = "belief"
+            finite = np.isfinite(row.get("x_ft", np.nan)) and np.isfinite(row.get("y_ft", np.nan))
+            row["track_state"] = "INFERRED" if finite else "UNLOCALIZABLE"
+            rows.append(row)
     return pd.DataFrame(rows).sort_values("frame").reset_index(drop=True)
 
 
